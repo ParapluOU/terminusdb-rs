@@ -1501,6 +1501,141 @@ impl super::client::TerminusDBHttpClient {
         Ok(self.clone())
     }
 
+    /// Deletes many documents in **one commit**.
+    ///
+    /// The ids go in the request body as a JSON array, which
+    /// `DELETE /api/document` reads when no `id=` query parameter is given;
+    /// the server collects the whole list and deletes it inside a single
+    /// `with_transaction`, so N documents cost **one** commit instead of N.
+    /// That matters on a database every writer shares: TerminusDB commits
+    /// optimistically and gives up after a fixed number of retries, so a loop
+    /// of per-document deletes both costs N commits and contends N times.
+    ///
+    /// # Arguments
+    /// * `ids` - The document ids to delete (`Person/alice`, or a full IRI)
+    /// * `spec` - Branch specification indicating which branch to delete from
+    /// * `author` - Author of the deletion
+    /// * `message` - Commit message for the deletion
+    /// * `graph_type` - Graph type (usually "instance")
+    /// * `opts` - Delete options controlling the deletion behavior
+    ///
+    /// # Edges
+    /// * **An empty list sends no request and makes no commit.** It returns
+    ///   `Ok` immediately — an empty delete must not leave an empty commit in
+    ///   the history.
+    /// * **An id that does not exist is silently skipped**, and the other ids
+    ///   of the batch are still deleted. This differs from
+    ///   [`delete_document`](Self::delete_document), which fails the whole
+    ///   request with `document_not_found` for an unknown id: the server's
+    ///   bulk path resolves each id against the layer and keeps only the ones
+    ///   it finds (`delete_documents_bulk_with_roots`), while the single-id
+    ///   path raises on a missing one (`delete_document_by_iri`). A caller
+    ///   that relies on a per-document "was it there?" answer must therefore
+    ///   check existence itself — see
+    ///   [`check_existing_ids`](Self::check_existing_ids) — rather than read
+    ///   it off this call's result. (Measured: the server answers `404
+    ///   api:DocumentNotFound` for a missing id on the `id=` route and `204`
+    ///   on this one.)
+    /// * **A batch in which *nothing* exists makes no commit** — the
+    ///   transaction has no change to record. Measured, not assumed:
+    ///   `test_delete_documents.rs`.
+    /// * **`DeleteOpts::nuke_all_data()` ignores the list** and removes all
+    ///   data from the graph, exactly as it does through `delete_document`.
+    /// * Duplicate ids in the list are harmless.
+    ///
+    /// # Cost
+    /// One HTTP request and one commit, whatever the length of the list. The
+    /// whole list is sent in the body, so a very large batch is bounded by the
+    /// server's `content_length` limit rather than by the URL length.
+    ///
+    /// # Example
+    /// ```rust,no_run
+    /// # use terminusdb_client::*;
+    /// # use terminusdb_client::document::DeleteOpts;
+    /// # async fn example(client: TerminusDBHttpClient, spec: BranchSpec) -> anyhow::Result<()> {
+    /// client.delete_documents(
+    ///     ["Cell/a", "Cell/b", "Cell/c"],
+    ///     &spec,
+    ///     "admin",
+    ///     "Replaced the row",
+    ///     "instance",
+    ///     DeleteOpts::document_only(),
+    /// ).await?;
+    /// # Ok(())
+    /// # }
+    /// ```
+    #[instrument(
+        name = "terminus.document.delete_many",
+        skip(self, ids),
+        fields(
+            db = %spec.db,
+            branch = ?spec.branch,
+            graph_type = %graph_type,
+            nuke = opts.is_nuke()
+        ),
+        err
+    )]
+    pub async fn delete_documents(
+        &self,
+        ids: impl IntoIterator<Item = impl AsRef<str>>,
+        spec: &BranchSpec,
+        author: &str,
+        message: &str,
+        graph_type: &str,
+        opts: DeleteOpts,
+    ) -> anyhow::Result<Self> {
+        let ids: Vec<String> = ids.into_iter().map(|id| id.as_ref().to_string()).collect();
+
+        if opts.is_nuke() {
+            debug!(
+                "⚠️  WARNING: Nuclear deletion requested - this will remove ALL data from the graph, and the id list is ignored!"
+            );
+            return self
+                .delete_document(None, spec, author, message, graph_type, opts)
+                .await;
+        }
+
+        // No ids means nothing to delete. Sending the request anyway would
+        // make an empty commit (and the server would refuse a zero-length
+        // body with `missing_targets`).
+        if ids.is_empty() {
+            debug!("delete_documents called with no ids: no request, no commit");
+            return Ok(self.clone());
+        }
+
+        let uri = self
+            .build_url()
+            .endpoint("document")
+            .database(spec)
+            .document_delete_params(author, message, graph_type, &opts, None)
+            .build();
+
+        debug!("Deleting {} documents at URI: {}", ids.len(), &uri);
+
+        let res = self
+            .http
+            .delete(uri)
+            .basic_auth(&self.user, Some(&self.pass))
+            .json(&ids)
+            .send()
+            .await?;
+
+        // The server answers 204 with no body on success, so a successful
+        // delete has nothing to deserialise; anything else carries the
+        // reason in a JSON error document.
+        let status = res.status();
+        if status.is_success() {
+            debug!("Successfully deleted {} documents in one commit", ids.len());
+            return Ok(self.clone());
+        }
+
+        if let Ok(err) = self.parse_response::<ErrorResponse>(res).await {
+            bail!("failed to delete documents: {:#?}", err);
+        }
+
+        bail!("failed to delete documents: server answered {}", status);
+    }
+
     /// Checks which of the given IDs already exist in the database using a single WOQL query.
     ///
     /// This method uses WOQL's `or()` combined with `count()` queries to check multiple
