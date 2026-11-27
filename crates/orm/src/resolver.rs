@@ -107,7 +107,7 @@ pub struct QueryPlan {
 /// `terminusdb:///data/Writer/abc`), so an id taken straight from an insert
 /// result no longer matches and the query silently returns nothing. Expand
 /// here, leaving ids that already carry a scheme alone.
-fn graphql_document_iri(id: &str) -> String {
+pub(crate) fn graphql_document_iri(id: &str) -> String {
     if id.contains("://") {
         id.to_string()
     } else {
