@@ -328,6 +328,35 @@ Writer::find(id).with_opts::<BlogPost, (), BlogPostOrdering>(
     }));
 ```
 
+### Counting without fetching: `count()`
+
+`count()` is a terminal that answers a number and nothing else. It asks the
+server's root `_count(<Model>: <filter>)` field, which counts inside the store
+— with an empty filter by summing `rdf:type` edge counts off the indexes, with
+a filter by running the ordinary lookup and counting the matches. No document
+is materialised and **no id crosses the wire**, so it is strictly less work
+than stopping after Phase 1 (which would still carry back every matching id)
+and it is the only cheap count that can honour a filter at all (the document
+API's `counted=true` takes only a `type`).
+
+```rust
+let open = Ticket::query(TicketFilter {
+        status: Some(StringFilter { eq: Some("open".into()), ..Default::default() }),
+        ..Default::default()
+    })
+    .with_client(&client)
+    .count(&spec)
+    .await?;                      // -> u64, one GraphQL request
+
+let all = Ticket::query_all().with_client(&client).count(&spec).await?;
+let present = Ticket::find_all(ids).with_client(&client).count(&spec).await?; // how many exist
+```
+
+Edges: relations are ignored (they do not change how many `T` match);
+`limit`/`offset` are **refused** rather than quietly counted past, because
+`_count` has no page — count the filter and page the fetch; an id-based query
+counts how many of those ids exist, through the filter envelope's `_ids`.
+
 ### Executing Queries
 
 ```rust

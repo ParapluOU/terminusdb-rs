@@ -1256,6 +1256,126 @@ impl<T: OrmModel, C: ClientProvider> ModelQuery<T, C> {
             anyhow::anyhow!("No {} found for the given ID", std::any::type_name::<T>())
         })
     }
+
+    /// Count the documents this query matches, **without fetching any bodies**.
+    ///
+    /// # What it costs
+    /// One GraphQL request and nothing else. It asks the server's root
+    /// `_count(<Model>: <filter>)` field, which counts inside the store: with
+    /// an empty filter the server sums the `rdf:type` edge counts of the class
+    /// and its subclasses straight off its indexes, and with a filter it runs
+    /// the same lookup an ordinary query runs but counts the matches instead
+    /// of collecting them. Either way no document is materialised and no id
+    /// crosses the wire.
+    ///
+    /// That is why this is **not** the ORM's usual two-phase path. Stopping
+    /// after Phase 1 (`discover_primary_ids`) would also avoid the bodies, but
+    /// it would still carry every matching id back — O(n) bytes for a number —
+    /// and the server would still enumerate the matches. `_count` is strictly
+    /// less work for the server and a constant-size answer. The document
+    /// API's `counted=true`
+    /// ([`document_count`](terminusdb_client::TerminusDBHttpClient::document_count))
+    /// is comparably cheap but takes only a `type` filter, so it cannot answer
+    /// a filtered query at all.
+    ///
+    /// # Example
+    /// ```ignore
+    /// let open = Ticket::query(TicketFilter {
+    ///         status: Some(StringFilter { eq: Some("open".into()), ..Default::default() }),
+    ///         ..Default::default()
+    ///     })
+    ///     .with_client(&client)
+    ///     .count(&spec)
+    ///     .await?;
+    /// ```
+    ///
+    /// # Edges
+    /// * **Relations are ignored.** `.with::<R>()` and friends load related
+    ///   documents; they do not change how many `T` match, so a count is of
+    ///   the primary type alone.
+    /// * **`limit` / `offset` are refused**, loudly, rather than quietly
+    ///   counted past: `_count` has no such argument, and a caller writing
+    ///   `query(f).limit(20).count()` means one of two different things.
+    ///   Count the filter, then page the fetch.
+    /// * **An id-based query** (`find`, `find_all`) counts how many of those
+    ///   ids actually exist, through the filter envelope's `_ids`. An empty
+    ///   `find_all` is 0 with no request.
+    /// * A query that is both id-based and filtered is refused; the public
+    ///   constructors cannot build one.
+    pub async fn count(self, spec: &BranchSpec) -> anyhow::Result<u64>
+    where
+        C: ClientProvider,
+        T: ToSchemaClass,
+    {
+        use terminusdb_client::graphql::GraphQLRequest;
+
+        if self.limit.is_some() || self.offset.is_some() {
+            anyhow::bail!(
+                "count() cannot honour limit/offset: TerminusDB's _count takes no page. \
+                 Count the filter and page the fetch separately."
+            );
+        }
+
+        let type_name = T::to_class();
+
+        let filter_gql = match (self.primary_ids.is_empty(), &self.filter_gql) {
+            (true, Some(filter)) => filter.clone(),
+            (true, None) => "{}".to_string(),
+            (false, None) => {
+                // Count how many of the named ids are really there. `_ids`
+                // matches the full document IRI, as `id:`/`ids:` do.
+                let ids = self
+                    .primary_ids
+                    .iter()
+                    .map(|id| format!("\"{}\"", crate::resolver::graphql_document_iri(id)))
+                    .collect::<Vec<_>>()
+                    .join(", ");
+                format!("{{_ids: [{}]}}", ids)
+            }
+            (false, Some(_)) => anyhow::bail!(
+                "count() cannot combine explicit ids with a filter; \
+                 use one or the other"
+            ),
+        };
+
+        let graphql_query = count_gql(&type_name, &filter_gql);
+
+        #[cfg(feature = "debug-graphql")]
+        eprintln!("count query: {}", graphql_query);
+
+        let response = self
+            .client
+            .client()
+            .execute_graphql::<serde_json::Value>(
+                &spec.db,
+                spec.branch.as_deref(),
+                GraphQLRequest::new(&graphql_query),
+                None,
+            )
+            .await?;
+
+        if let Some(errors) = &response.errors {
+            if !errors.is_empty() {
+                let error_msgs: Vec<_> = errors.iter().map(|e| e.message.clone()).collect();
+                return Err(anyhow::anyhow!("GraphQL errors: {:?}", error_msgs));
+            }
+        }
+
+        let count = response
+            .data
+            .as_ref()
+            .and_then(|d| d.get("_count"))
+            .and_then(|v| v.as_i64())
+            .ok_or_else(|| {
+                anyhow::anyhow!("_count answered without an integer: {:?}", response.data)
+            })?;
+
+        if count < 0 {
+            anyhow::bail!("_count answered a negative number: {}", count);
+        }
+
+        Ok(count as u64)
+    }
 }
 
 /// Additional methods for queries with ordering.
@@ -1310,5 +1430,34 @@ mod tests {
     fn test_model_query_builder() {
         // Test that the builder can be constructed (compile-time test)
         // We can't actually test ModelQuery without a concrete OrmModel type
+    }
+}
+
+/// The GraphQL a [`ModelQuery::count`] sends.
+///
+/// Kept apart from the request so its shape can be asserted without a server:
+/// the whole point of a count is that it selects **no field at all**, so the
+/// answer is one number rather than a document or even an id.
+pub(crate) fn count_gql(type_name: &str, filter_gql: &str) -> String {
+    format!("query {{\n  _count({}: {})\n}}", type_name, filter_gql)
+}
+
+#[cfg(test)]
+mod count_query_tests {
+    use super::count_gql;
+
+    #[test]
+    fn a_count_selects_nothing() {
+        let q = count_gql("Comment", "{}");
+        assert!(q.contains("_count(Comment: {})"), "{q}");
+        // No selection set, so neither bodies nor ids come back.
+        assert!(!q.contains("_id"), "{q}");
+        assert!(!q.contains("limit"), "{q}");
+    }
+
+    #[test]
+    fn a_filter_is_passed_as_the_model_argument() {
+        let q = count_gql("Comment", "{text: {eq: \"hi\"}}");
+        assert!(q.contains("_count(Comment: {text: {eq: \"hi\"}})"), "{q}");
     }
 }
