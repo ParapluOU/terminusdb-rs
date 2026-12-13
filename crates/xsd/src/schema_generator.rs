@@ -46,6 +46,37 @@ pub struct XsdToSchemaGenerator {
     /// auto-detected entry_point_elements. Only these elements (and additional_document_roots)
     /// will be non-subdocuments. Everything else becomes a subdocument.
     pub entry_points: Option<Vec<String>>,
+    /// When set, **no** element of the XSD becomes a document root: every
+    /// generated class is a subdocument.
+    ///
+    /// This is for a caller that supplies a document class of its own and hangs
+    /// the XSD's element tree off it as subdocuments. Pubbin does exactly that
+    /// — a chunk is one document of a generic chunk class and the root
+    /// element's tree is inside it — because `@subdocument` is a property of a
+    /// **class** and not of a use: making `Scene` a document so that a scene can
+    /// be a chunk would make every nested `<scene>` a document too, and a
+    /// `<play>` with inline scenes would shatter into several documents.
+    ///
+    /// Distinct from `with_entry_points(std::iter::empty())`: an explicitly
+    /// empty entry-point list falls through to the auto-detection fallback
+    /// below, which treats *every* root element as a document. Saying "none"
+    /// has to be its own statement, or it cannot be said at all.
+    pub suppress_document_roots: bool,
+    /// The namespace the generated **classes** are named in, overriding the
+    /// namespace derived from the XSD's `targetNamespace`.
+    ///
+    /// The two are different facts and the distinction is load-bearing. A
+    /// `targetNamespace` is what **documents** use: it is the customer's
+    /// serialization contract and it says what their XML's elements are called.
+    /// It is **not unique per schema** — two versions of one standard share it,
+    /// and a schema may declare none at all — so it cannot name the classes of
+    /// a store that is to hold more than one schema's chunks without them
+    /// colliding. A caller that owns such a store names the classes itself,
+    /// from something that *is* unique (Pubbin uses the schema's id).
+    ///
+    /// Only the class namespace moves. The prefixes the XSD declares, which are
+    /// what prefixed attribute names resolve against, are untouched.
+    pub storage_namespace: Option<String>,
     /// Maps restricted simple type names to their base XSD types.
     /// Built during generate() so map_xsd_type_to_tdb_class can resolve
     /// type aliases like HeadingLevelType → xs:positiveInteger → xsd:integer.
@@ -58,6 +89,8 @@ impl XsdToSchemaGenerator {
             namespace: "terminusdb://schema#".to_string(),
             additional_document_roots: Vec::new(),
             entry_points: None,
+            suppress_document_roots: false,
+            storage_namespace: None,
             simple_type_bases: std::collections::HashMap::new(),
         }
     }
@@ -67,6 +100,8 @@ impl XsdToSchemaGenerator {
             namespace: namespace.into(),
             additional_document_roots: Vec::new(),
             entry_points: None,
+            suppress_document_roots: false,
+            storage_namespace: None,
             simple_type_bases: std::collections::HashMap::new(),
         }
     }
@@ -94,6 +129,21 @@ impl XsdToSchemaGenerator {
         entry_points: impl IntoIterator<Item = impl Into<String>>,
     ) -> Self {
         self.entry_points = Some(entry_points.into_iter().map(|s| s.into()).collect());
+        self
+    }
+
+    /// Generate every class as a subdocument: nothing of the XSD is a document
+    /// root. See [`suppress_document_roots`](Self::suppress_document_roots).
+    pub fn with_no_document_roots(mut self) -> Self {
+        self.suppress_document_roots = true;
+        self
+    }
+
+    /// Name the generated classes in `namespace` whatever the XSD's
+    /// `targetNamespace` says. See
+    /// [`storage_namespace`](Self::storage_namespace).
+    pub fn with_storage_namespace(mut self, namespace: impl Into<String>) -> Self {
+        self.storage_namespace = Some(namespace.into());
         self
     }
 
@@ -173,7 +223,16 @@ impl XsdToSchemaGenerator {
             .as_ref()
             .unwrap_or(&xsd_schema.entry_point_elements);
 
-        let mut document_root_types: std::collections::HashSet<String> = {
+        let mut document_root_types: std::collections::HashSet<String> = if self
+            .suppress_document_roots
+        {
+            // The caller supplies the document class and hangs this schema's
+            // elements off it as subdocuments. Said here as an early, total
+            // answer rather than as an empty entry-point list, because the
+            // fallback below would read an empty list as "auto-detection found
+            // nothing" and make every root element a document.
+            std::collections::HashSet::new()
+        } else {
             use heck::ToPascalCase;
 
             // First, try to find matches from entry_point_elements
@@ -249,7 +308,15 @@ impl XsdToSchemaGenerator {
 
         // Merge additional document roots (chunk boundaries) configured by the caller.
         // Look up each element name in root_elements to resolve its type name.
-        for elem_name in &self.additional_document_roots {
+        //
+        // Skipped where the caller asked for no document roots at all: the two
+        // configurations contradict each other, and the total answer wins
+        // because it is the stronger statement.
+        for elem_name in self
+            .additional_document_roots
+            .iter()
+            .filter(|_| !self.suppress_document_roots)
+        {
             let elem_name_lower = elem_name.to_lowercase();
             let type_name = xsd_schema
                 .root_elements
@@ -371,8 +438,14 @@ impl XsdToSchemaGenerator {
     ) -> Result<(Context, Vec<Schema>)> {
         let schemas = self.generate(xsd_schema)?;
 
-        // Derive TerminusDB schema namespace from XSD target namespace
-        let raw_ns = match &xsd_schema.target_namespace {
+        // Derive TerminusDB schema namespace from XSD target namespace — unless
+        // the caller named a storage namespace, which overrides it. See
+        // [`storage_namespace`](Self::storage_namespace) for why a
+        // `targetNamespace` cannot serve as a per-schema class namespace.
+        let raw_ns = match &self.storage_namespace {
+            Some(ns) if ns.ends_with('#') || ns.ends_with('/') => ns.clone(),
+            Some(ns) => format!("{}#", ns),
+            None => match &xsd_schema.target_namespace {
             Some(ns) => {
                 // Ensure namespace ends with # or / for proper IRI formation
                 if ns.ends_with('#') || ns.ends_with('/') {
@@ -381,7 +454,8 @@ impl XsdToSchemaGenerator {
                     format!("{}#", ns)
                 }
             }
-            None => self.namespace.clone(),
+                None => self.namespace.clone(),
+            },
         };
 
         // Transform non-HTTP(S) namespaces (like URN) to valid HTTP URIs
