@@ -114,7 +114,7 @@ impl XsdModel {
         }
 
         // Deduplicate by schema ID
-        let tdb_schemas = generator.deduplicate_schemas(all_schemas);
+        let tdb_schemas = generator.deduplicate_schemas(all_schemas)?;
 
         let namespace = context.schema.clone();
         Ok(Self {
@@ -172,7 +172,7 @@ impl XsdModel {
             all_schemas.extend(schemas);
         }
 
-        let tdb_schemas = generator.deduplicate_schemas(all_schemas);
+        let tdb_schemas = generator.deduplicate_schemas(all_schemas)?;
         let namespace = context.schema.clone();
 
         Ok(Self {

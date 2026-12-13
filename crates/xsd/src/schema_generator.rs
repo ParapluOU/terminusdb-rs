@@ -83,6 +83,19 @@ pub struct XsdToSchemaGenerator {
     simple_type_bases: std::collections::HashMap<String, String>,
 }
 
+/// How a schema form reads its properties, which is what decides whether a
+/// property only one of two definitions has can be added to the other.
+///
+/// Named rather than a boolean argument: at the call site `Holds::OneOfThem`
+/// says which form is being merged, where `false` would say nothing.
+#[derive(Clone, Copy, Debug)]
+enum Holds {
+    /// A class: every property it declares is a property of every instance.
+    AllOfThem,
+    /// A tagged union: exactly one of its properties is ever set.
+    OneOfThem,
+}
+
 impl XsdToSchemaGenerator {
     pub fn new() -> Self {
         Self {
@@ -725,7 +738,7 @@ impl XsdToSchemaGenerator {
             }
         }
 
-        let deduplicated = self.deduplicate_schemas(all_schemas);
+        let deduplicated = self.deduplicate_schemas(all_schemas)?;
 
         println!(
             "\n✅ Generated {} unique schemas from {} entry point(s)",
@@ -853,7 +866,7 @@ impl XsdToSchemaGenerator {
         }
 
         // Deduplicate schemas by class ID
-        let deduplicated = self.deduplicate_schemas(all_schemas);
+        let deduplicated = self.deduplicate_schemas(all_schemas)?;
 
         println!(
             "\n✅ Generated {} unique schemas from {} entry point(s)",
@@ -1104,7 +1117,7 @@ impl XsdToSchemaGenerator {
             }
         }
 
-        let deduplicated = self.deduplicate_schemas(all_schemas);
+        let deduplicated = self.deduplicate_schemas(all_schemas)?;
         println!(
             "\n✅ Generated {} unique schemas from {} files",
             deduplicated.len(),
@@ -1141,35 +1154,344 @@ impl XsdToSchemaGenerator {
         Ok(xsd_files)
     }
 
-    /// Deduplicate schemas by class ID (namespace + name).
+    /// Reduce the schemas generated for a bundle to **one definition per
+    /// name**, losing nothing and refusing where nothing can be lost silently.
     ///
-    /// When multiple schemas define the same class, keep the first occurrence.
-    pub fn deduplicate_schemas(&self, schemas: Vec<Schema>) -> Vec<Schema> {
-        let mut seen = HashMap::new();
-        let mut deduplicated = Vec::new();
+    /// Three things happen and the distinction between them is the whole point.
+    ///
+    /// 1. **The same schema reached twice** — a bundle reaching one file
+    ///    through two `xs:include`s — is collapsed. This is what the function
+    ///    was written for.
+    /// 2. **Two definitions that can be made into one** are made into one, and
+    ///    that one says everything both said. It arises because the generator
+    ///    names a class after an element's local name, and an element declared
+    ///    in several places (or in two of a bundle's namespaces) is generated
+    ///    once per declaration with whatever children and attributes stood
+    ///    there. Since the two share a name they are, to TerminusDB, one class,
+    ///    and the only definition consistent with that which **drops nothing**
+    ///    is the one admitting both. Measured on the corpus, this is what every
+    ///    real repeat is: NISO-STS generates `Table` twice (the HTML model with
+    ///    `border`/`cellpadding`, and the CALS model with `colsep`/`rowsep`)
+    ///    and `Annotation` twice (its own, and MathML's `<annotation>`), and
+    ///    `kits/gdocs/` generates the tagged union `SemanticsChild` three
+    ///    times, MathML declaring `<semantics>` in three places with three
+    ///    child sets.
+    /// 3. **Two definitions that cannot** are refused, naming the key, what
+    ///    stands in the way, and both definitions.
+    ///
+    /// **Keeping the first and saying nothing — what this did until
+    /// 2026-12-13 — is none of those.** It is a class dropped, and silently:
+    /// nothing downstream can tell that the definition it was handed is not
+    /// what the XSD says. NISO-STS has been stored with the CALS table's
+    /// attributes missing that way, and with MathML's `<annotation>` storable
+    /// as nothing.
+    ///
+    /// **What the one definition is.** The weakest definition that can hold
+    /// everything either of them could hold. Anything but the properties — the
+    /// key, `@subdocument`, `@abstract`, `@unfoldable`, `@shared`, what it
+    /// inherits, its documentation — must be equal, because none of those is a
+    /// thing one reading can weaken into another. The properties are the union
+    /// of both, and a property only **one** of them has is taken as
+    /// `Optional` where it was mandatory: it is required in one declaration's
+    /// context and not in the other's, so in the one class it is required in
+    /// neither — NISO-STS's `PartOfSpeech` is `<part-of-speech>` holding text
+    /// in one place and carrying a required `@value` in another. Nothing is
+    /// lost by that: a constraint is loosened in **storage**, where what a
+    /// document must say is decided by validation against the XSD and not by
+    /// which properties a class makes mandatory. For a tagged union a variant
+    /// is added as it stands, exactly one ever being set, so there is nothing
+    /// to loosen.
+    ///
+    /// **What is refused** is a property both definitions have and describe
+    /// differently: two ranges for one name have no common reading, so there is
+    /// no definition that holds both and keeping either would silently store
+    /// one kind of content as another. An `Enum` and a `OneOfClass` are
+    /// reconciled only by being identical — an enum's values are what a
+    /// document may *say*, and widening them changes what the schema means
+    /// rather than reading it.
+    ///
+    /// The comparison is of what would be **stored** — each schema's own
+    /// namespaced JSON, with every object's keys ordered, so the order
+    /// properties were generated in is not read as a difference. `Schema`'s own
+    /// `PartialEq` compares class names alone and would call every repeat
+    /// identical, which is the fault this is written against.
+    ///
+    /// **Every form is keyed, not only `Class`.** Enums and tagged unions used
+    /// to fall into an unconditional `else` and be emitted once per generation,
+    /// so gdocs shipped three conflicting `SemanticsChild` unions to the server
+    /// and which one it kept was its business — the same silent choice, one
+    /// layer down.
+    pub fn deduplicate_schemas(&self, schemas: Vec<Schema>) -> Result<Vec<Schema>> {
+        // The order schemas were generated in is kept: it is what every
+        // existing caller and test reads, and a map's order is nobody's.
+        let mut order: Vec<String> = Vec::new();
+        let mut held: HashMap<String, Schema> = HashMap::new();
 
         for schema in schemas {
-            if let Schema::Class {
-                ref id, ref base, ..
-            } = schema
-            {
-                // Create unique key from namespace + id
-                let key = match base {
-                    Some(ns) => format!("{}#{}", ns, id),
-                    None => id.clone(),
-                };
-
-                if !seen.contains_key(&key) {
-                    seen.insert(key, true);
-                    deduplicated.push(schema);
+            let key = Self::schema_key(&schema);
+            match held.remove(&key) {
+                None => {
+                    order.push(key.clone());
+                    held.insert(key, schema);
                 }
-            } else {
-                // Non-class schemas (enums, etc.) - always include
-                deduplicated.push(schema);
+                Some(first) => {
+                    let one = Self::one_definition(&key, first, schema)?;
+                    held.insert(key, one);
+                }
             }
         }
 
-        deduplicated
+        Ok(order
+            .into_iter()
+            .map(|key| {
+                held.remove(&key)
+                    .expect("a key was put in `order` only with its schema")
+            })
+            .collect())
+    }
+
+    /// One definition saying what both say, or a refusal saying why it cannot
+    /// be had. See [`deduplicate_schemas`](Self::deduplicate_schemas).
+    fn one_definition(key: &str, first: Schema, second: Schema) -> Result<Schema> {
+        let refuse = |reason: String, first: &Schema, second: &Schema| {
+            crate::XsdError::ConflictingSchema {
+                name: key.to_string(),
+                reason,
+                first: Self::canonical_json(&first.to_namespaced_json()),
+                second: Self::canonical_json(&second.to_namespaced_json()),
+            }
+        };
+
+        // The same schema reached twice. Nothing to reconcile.
+        if Self::canonical_json(&first.to_namespaced_json())
+            == Self::canonical_json(&second.to_namespaced_json())
+        {
+            return Ok(first);
+        }
+
+        // Everything that is not a property has to agree, and it is compared
+        // as the server would see it rather than field by field, so a field
+        // added to `Schema` is covered without a change here.
+        if Self::canonical_json(&Self::without_properties(&first).to_namespaced_json())
+            != Self::canonical_json(&Self::without_properties(&second).to_namespaced_json())
+        {
+            return Err(refuse(
+                "they differ in something other than their properties — the key, \
+                 whether they are a subdocument, what they inherit or how they are \
+                 documented — and that is not a reading of one class but two"
+                    .to_string(),
+                &first,
+                &second,
+            ));
+        }
+
+        match (&first, &second) {
+            (
+                Schema::Class { properties: ours, .. },
+                Schema::Class { properties: theirs, .. },
+            ) => {
+                let merged = Self::merged_properties(key, ours, theirs, Holds::AllOfThem)
+                    .map_err(|reason| refuse(reason, &first, &second))?;
+                Ok(Self::with_properties(first, merged))
+            }
+            (
+                Schema::TaggedUnion { properties: ours, .. },
+                Schema::TaggedUnion { properties: theirs, .. },
+            ) => {
+                let merged = Self::merged_properties(key, ours, theirs, Holds::OneOfThem)
+                    .map_err(|reason| refuse(reason, &first, &second))?;
+                Ok(Self::with_properties(first, merged))
+            }
+            // An enum's values are what a document may *say*; widening them
+            // changes what the schema means rather than reading it, so two
+            // enums of one name are reconciled only by being identical — and
+            // they are not, or the comparison above would have returned.
+            (Schema::Enum { .. }, Schema::Enum { .. }) => Err(refuse(
+                "two enumerations of one name list different values, and admitting \
+                 both would let a document say something neither says"
+                    .to_string(),
+                &first,
+                &second,
+            )),
+            // A `OneOfClass` is a set of alternative property groups and has no
+            // single property list to merge.
+            (Schema::OneOfClass { .. }, Schema::OneOfClass { .. }) => Err(refuse(
+                "two `OneOfClass` definitions of one name cannot be read as one"
+                    .to_string(),
+                &first,
+                &second,
+            )),
+            // The key carries the form, so two schemas under one key are of one
+            // form. Said rather than passed over, so that a form added to
+            // `Schema` is a compile error here.
+            (Schema::Class { .. }, _)
+            | (Schema::TaggedUnion { .. }, _)
+            | (Schema::Enum { .. }, _)
+            | (Schema::OneOfClass { .. }, _) => Err(refuse(
+                "they are not even of the same form".to_string(),
+                &first,
+                &second,
+            )),
+        }
+    }
+
+    /// The properties of both definitions as one list, or why they cannot be
+    /// one.
+    ///
+    /// `holds` says how the form reads its properties, which decides what
+    /// happens to one that only one definition has: a class holds all of them,
+    /// so a mandatory one is taken as `Optional`; a tagged union holds exactly
+    /// one of them, so an added variant binds nothing and is taken as it
+    /// stands.
+    fn merged_properties(
+        key: &str,
+        ours: &[Property],
+        theirs: &[Property],
+        holds: Holds,
+    ) -> std::result::Result<Vec<Property>, String> {
+        let mut merged = ours.to_vec();
+        let mut added: Vec<Property> = Vec::new();
+        for theirs in theirs {
+            match ours.iter().find(|ours| ours.name == theirs.name) {
+                Some(ours) if ours == theirs => {}
+                Some(ours) => {
+                    return Err(format!(
+                        "both say what `{}` of `{key}` holds and they do not agree: \
+                         `{}` against `{}`",
+                        theirs.name, ours.class, theirs.class
+                    ));
+                }
+                None => {
+                    let mut theirs = theirs.clone();
+                    // Required in one declaration's context and not in the
+                    // other's, so required in neither of the one class.
+                    if matches!(holds, Holds::AllOfThem) && theirs.r#type.is_none() {
+                        theirs.r#type = Some(TypeFamily::Optional);
+                    }
+                    added.push(theirs);
+                }
+            }
+        }
+        // Whatever each was generated in order of, what is added is added in
+        // one order, so the merged definition does not depend on which
+        // declaration the generator reached first.
+        added.sort_by(|a, b| a.name.cmp(&b.name));
+        merged.extend(added);
+        Ok(merged)
+    }
+
+    /// The same schema with no properties, for comparing everything else about
+    /// it.
+    fn without_properties(schema: &Schema) -> Schema {
+        Self::with_properties(schema.clone(), Vec::new())
+    }
+
+    /// The same schema carrying `properties`.
+    fn with_properties(schema: Schema, properties: Vec<Property>) -> Schema {
+        match schema {
+            Schema::Class {
+                id,
+                base,
+                key,
+                documentation,
+                subdocument,
+                r#abstract,
+                inherits,
+                unfoldable,
+                shared,
+                properties: _,
+            } => Schema::Class {
+                id,
+                base,
+                key,
+                documentation,
+                subdocument,
+                r#abstract,
+                inherits,
+                unfoldable,
+                shared,
+                properties,
+            },
+            Schema::TaggedUnion {
+                id,
+                base,
+                key,
+                r#abstract,
+                documentation,
+                subdocument,
+                properties: _,
+                unfoldable,
+                shared,
+            } => Schema::TaggedUnion {
+                id,
+                base,
+                key,
+                r#abstract,
+                documentation,
+                subdocument,
+                properties,
+                unfoldable,
+                shared,
+            },
+            // Neither an enum nor a `OneOfClass` carries a property list of
+            // this shape; both are only ever compared whole.
+            other @ (Schema::Enum { .. } | Schema::OneOfClass { .. }) => other,
+        }
+    }
+
+    /// The name a schema is reduced under: its form, its namespace and its id.
+    ///
+    /// The **form** is part of it because a class and an enum of one name are
+    /// two different things to TerminusDB and neither reads as the other. Every
+    /// variant is named explicitly, so a form added to `Schema` is a compile
+    /// error here rather than a schema that quietly stops being checked.
+    fn schema_key(schema: &Schema) -> String {
+        let (form, id, base) = match schema {
+            Schema::Class { id, base, .. } => ("Class", id, base.clone()),
+            Schema::TaggedUnion { id, base, .. } => ("TaggedUnion", id, base.clone()),
+            Schema::Enum { id, base, .. } => ("Enum", id, base.clone()),
+            // A `OneOfClass` carries no namespace of its own; its id is the
+            // whole of its identity.
+            Schema::OneOfClass { id, .. } => ("OneOfClass", id, None),
+        };
+        match base {
+            Some(ns) => format!("{form} {ns}{id}"),
+            None => format!("{form} {id}"),
+        }
+    }
+
+    /// A schema's stored JSON with every object's keys in order, so two
+    /// renderings of one definition compare equal whatever order their
+    /// properties were generated in.
+    ///
+    /// `serde_json`'s map is a `BTreeMap` by default but an insertion-ordered
+    /// map wherever any crate in the build asks for `preserve_order`, which one
+    /// in this workspace does — so the ordering cannot be left to it.
+    fn canonical_json(value: &serde_json::Value) -> String {
+        fn ordered(value: &serde_json::Value) -> serde_json::Value {
+            match value {
+                serde_json::Value::Object(map) => {
+                    let sorted: std::collections::BTreeMap<&String, serde_json::Value> =
+                        map.iter().map(|(k, v)| (k, ordered(v))).collect();
+                    serde_json::Value::Array(
+                        sorted
+                            .into_iter()
+                            .map(|(k, v)| {
+                                serde_json::Value::Array(vec![
+                                    serde_json::Value::String(k.clone()),
+                                    v,
+                                ])
+                            })
+                            .collect(),
+                    )
+                }
+                serde_json::Value::Array(items) => {
+                    serde_json::Value::Array(items.iter().map(ordered).collect())
+                }
+                other => other.clone(),
+            }
+        }
+        ordered(value).to_string()
     }
 
     /// Generate TerminusDB schema(s) from an XSD complex type.

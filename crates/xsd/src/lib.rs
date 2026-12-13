@@ -65,6 +65,27 @@ pub enum XsdError {
 
     #[error("Value conversion error: {0}")]
     Conversion(String),
+
+    /// Two **different** schemas were generated under one name and cannot be
+    /// reconciled into one that says everything both said.
+    ///
+    /// Raised by [`schema_generator::XsdToSchemaGenerator::deduplicate_schemas`].
+    /// See its documentation for the three cases and why only this one is a
+    /// refusal.
+    #[error(
+        "the schema generated two different definitions of `{name}` and they cannot be made into one: {reason}. \
+         The first is {first} and the second is {second}"
+    )]
+    ConflictingSchema {
+        /// The name both definitions were generated under: form, namespace, id.
+        name: String,
+        /// What stands in the way of one definition saying what both said.
+        reason: String,
+        /// What was generated first, as it would be stored.
+        first: String,
+        /// What was generated afterwards under the same name.
+        second: String,
+    },
 }
 
 pub type Result<T> = std::result::Result<T, XsdError>;

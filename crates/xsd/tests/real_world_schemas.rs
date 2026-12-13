@@ -340,7 +340,7 @@ fn test_schema_deduplication() {
     }
 
     // After deduplication, there should be no duplicates
-    let deduplicated = generator.deduplicate_schemas(schemas.clone());
+    let deduplicated = generator.deduplicate_schemas(schemas.clone()).expect("the corpus generates no two definitions of one name");
     let mut dedup_ids = std::collections::HashSet::new();
     for schema in &deduplicated {
         if let Schema::Class { id, .. } = schema {
