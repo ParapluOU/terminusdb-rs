@@ -182,9 +182,7 @@ fn test_parse_gnostyx_demo_files() {
             }
             Err(e) => {
                 fail_count += 1;
-                if errors.len() < 10 {
-                    errors.push((file.clone(), e.to_string()));
-                }
+                errors.push((file.clone(), e.to_string()));
             }
         }
     }
@@ -195,7 +193,7 @@ fn test_parse_gnostyx_demo_files() {
 
     if !errors.is_empty() {
         println!("\nFirst {} errors:", errors.len().min(10));
-        for (file, err) in &errors {
+        for (file, err) in errors.iter().take(10) {
             let filename = file.file_name().unwrap_or_default().to_string_lossy();
             println!(
                 "  {}: {}",
@@ -205,11 +203,27 @@ fn test_parse_gnostyx_demo_files() {
         }
     }
 
-    // Allow some failures but most should parse
+    // A file is refused where it holds an element this model does not have
+    // in that place: `ditabase.xsd`, loaded as it is here, lets `<p>` hold no
+    // `<codeph>` and `<cmd>` no `<uicontrol>`, the domains not reaching it.
+    // Those files used to count as parsed — the element was kept as its text
+    // under a property its parent does not have, which the server refuses on
+    // insert — so the rate asserted here was of parses and not of documents
+    // that could be stored. Every refusal must be that one, said by name —
+    // or the file not being XML this parser reads at all (an `&nbsp;` with no
+    // DTD to declare it).
+    for (file, err) in &errors {
+        assert!(
+            err.contains("may not hold") || err.starts_with("XML parsing error"),
+            "{} was refused for another reason than an element the model lacks: {}",
+            file.display(),
+            err
+        );
+    }
     let success_rate = success_count as f64 / files.len() as f64;
     assert!(
-        success_rate > 0.5,
-        "Expected >50% parse success rate, got {:.1}%",
+        success_rate > 0.25,
+        "Expected >25% of the files to use only what the model has, got {:.1}%",
         success_rate * 100.0
     );
 }

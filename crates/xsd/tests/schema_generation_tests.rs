@@ -353,32 +353,35 @@ fn test_generated_schemas_use_correct_key_strategy() {
 }
 
 #[test]
-fn test_namespace_preserved_in_base_for_multi_namespace_support() {
-    // Schema classes SHOULD set `base` to the XSD namespace because:
-    // 1. This enables to_namespaced_json() to produce fully-qualified URIs
-    // 2. Fully-qualified URIs allow multiple schemas with same class names to coexist
-    //    (e.g., "http://example.com/book#DocumentType" vs "http://example.com/library#DocumentType")
-    // 3. Instance @type uses fully-qualified URI to match the correct schema
+fn test_base_is_the_default_namespace_and_never_where_a_class_is_named_apart() {
+    // `base` is what a **bare** class id resolves against, and nothing else.
+    // It used to be set to the XSD's `targetNamespace` on every class of a
+    // bundle, whichever namespace the class was declared in, and then
+    // rewritten to the database's `@schema` — so it never told two classes
+    // apart. A class of another namespace than the bundle's own says so in its
+    // **id**, as a prefix the `@context` binds (see `names.rs`).
     let xsd_path = concat!(
         env!("CARGO_MANIFEST_DIR"),
         "/tests/fixtures/simple_book.xsd"
     );
     let xsd_schema = XsdSchema::from_xsd_file(xsd_path, None::<&str>).unwrap();
 
+    // Generated without a context, a class is in no namespace yet.
     let mut generator = XsdToSchemaGenerator::new();
     let schemas = generator.generate(&xsd_schema).unwrap();
+    let Schema::Class { base, id, .. } = find_class(&schemas, "BookType").expect("BookType not found") else {
+        unreachable!("find_class answers classes")
+    };
+    assert_eq!(id, "BookType", "a class of the bundle's own namespace is written bare");
+    assert_eq!(*base, None, "base is the context's to say");
 
-    let book_type = find_class(&schemas, "BookType").expect("BookType not found");
-    if let Schema::Class { base, .. } = book_type {
-        assert!(
-            base.is_some(),
-            "Namespace should be preserved in base for multi-namespace support"
-        );
-        assert!(
-            base.as_ref().unwrap().contains("example.com"),
-            "Base should contain original namespace"
-        );
-    }
+    // Generated with one, every class resolves against the context's `@schema`.
+    let (context, schemas) = generator.generate_with_context(&xsd_schema).unwrap();
+    assert!(context.schema.contains("example.com/book"), "{}", context.schema);
+    let Schema::Class { base, .. } = find_class(&schemas, "BookType").expect("BookType not found") else {
+        unreachable!("find_class answers classes")
+    };
+    assert_eq!(base.as_deref(), Some(context.schema.as_str()));
 }
 
 // ============================================================================

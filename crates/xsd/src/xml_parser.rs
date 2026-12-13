@@ -76,6 +76,13 @@ pub struct XmlToInstanceParser<'a> {
     schemas: BTreeMap<String, &'a Schema>,
     /// Mapping from element names to TerminusDB class names
     element_to_class: std::collections::HashMap<String, String>,
+    /// Which element stands where, and as which class: what the
+    /// order-preserving walk reads an element by. See
+    /// [`ElementIndex`](crate::names::ElementIndex).
+    index: Option<&'a crate::names::ElementIndex>,
+    /// The namespace of every element of the document being read, by the
+    /// element's address. See [`reading`](Self::reading).
+    namespaces: std::collections::HashMap<usize, Option<String>>,
 }
 
 impl<'a> XmlToInstanceParser<'a> {
@@ -96,6 +103,8 @@ impl<'a> XmlToInstanceParser<'a> {
         Self {
             schemas: schema_map,
             element_to_class: std::collections::HashMap::new(),
+            index: None,
+            namespaces: std::collections::HashMap::new(),
         }
     }
 
@@ -123,6 +132,101 @@ impl<'a> XmlToInstanceParser<'a> {
         Self {
             schemas: schema_map,
             element_to_class,
+            index: None,
+            namespaces: std::collections::HashMap::new(),
+        }
+    }
+
+    /// Create a parser that reads elements by the schema's own index of them:
+    /// each element by its **name and namespace** in the place it stands, and
+    /// never by its local name alone.
+    pub fn with_index(schemas: &'a [Schema], index: &'a crate::names::ElementIndex) -> Self {
+        let mut parser = Self::new(schemas);
+        parser.index = Some(index);
+        parser
+    }
+
+    /// Say which document is being read, so that each of its elements is read
+    /// in the **namespace** it is in.
+    ///
+    /// `root` is `xml` parsed, and has no namespaces in it: the document model
+    /// this crate is handed drops an element's prefix as it reads it and never
+    /// resolves a default namespace, so every element says it is in none. An
+    /// element's namespace decides which element it *is* — MathML's
+    /// `<annotation>` is not NISO-STS's — so the text is read once more, for
+    /// the namespaces alone, and the two are lined up in document order. They
+    /// are refused where they do not line up, which would mean the two
+    /// readings disagree about what the document's elements are.
+    ///
+    /// Without this an element is read as the document saying nothing about
+    /// its namespace: by its local name where that names one element in its
+    /// place, and refused where it names two.
+    pub fn reading(mut self, xml: &str, root: &Element) -> ParseResult<Self> {
+        use quick_xml::events::Event;
+        use quick_xml::name::ResolveResult;
+
+        let mut reader = quick_xml::NsReader::from_str(xml);
+        let mut in_order: Vec<Option<String>> = Vec::new();
+        loop {
+            let (resolved, event) = reader
+                .read_resolved_event()
+                .map_err(|e| XmlParseError::parse(format!("reading the document's namespaces: {e}")))?;
+            match event {
+                Event::Start(_) | Event::Empty(_) => in_order.push(match resolved {
+                    ResolveResult::Bound(namespace) => Some(
+                        std::str::from_utf8(namespace.as_ref())
+                            .map_err(|e| XmlParseError::parse(format!("a namespace of the document is not UTF-8: {e}")))?
+                            .to_string(),
+                    ),
+                    ResolveResult::Unbound => None,
+                    ResolveResult::Unknown(prefix) => {
+                        return Err(XmlParseError::parse(format!(
+                            "the document uses the prefix `{}` and binds it to no namespace",
+                            String::from_utf8_lossy(&prefix)
+                        )));
+                    }
+                }),
+                Event::Eof => break,
+                // Only an element has a name to resolve.
+                Event::End(_)
+                | Event::Text(_)
+                | Event::CData(_)
+                | Event::Comment(_)
+                | Event::Decl(_)
+                | Event::PI(_)
+                | Event::DocType(_) => {}
+            }
+        }
+
+        fn line_up(
+            elem: &Element,
+            in_order: &mut std::vec::IntoIter<Option<String>>,
+            held: &mut std::collections::HashMap<usize, Option<String>>,
+        ) -> ParseResult<()> {
+            let namespace = in_order.next().ok_or_else(|| {
+                XmlParseError::parse(format!("the document was read twice and `{}` is an element of one reading only", elem.local_name()))
+            })?;
+            held.insert(elem as *const Element as usize, namespace);
+            for child in &elem.children {
+                line_up(child, in_order, held)?;
+            }
+            Ok(())
+        }
+        let mut in_order = in_order.into_iter();
+        line_up(root, &mut in_order, &mut self.namespaces)?;
+        if in_order.next().is_some() {
+            return Err(XmlParseError::parse(
+                "the document was read twice and one reading holds more elements than the other",
+            ));
+        }
+        Ok(self)
+    }
+
+    /// The namespace `elem` is in, where the document being read is known.
+    fn namespace_of<'e>(&'e self, elem: &'e Element) -> Option<&'e str> {
+        match self.namespaces.get(&(elem as *const Element as usize)) {
+            Some(namespace) => namespace.as_deref(),
+            None => elem.namespace(),
         }
     }
 
@@ -990,8 +1094,33 @@ impl<'a> XmlToInstanceParser<'a> {
         None
     }
 
+    /// The instance a document rooted at `elem` is.
+    ///
+    /// The root is found by its name **and namespace** among the schema's
+    /// global elements, and every element below it by the place it stands in:
+    /// what its parent may hold there says which element it is and which
+    /// class an instance of it is. Nothing is resolved by a local name alone,
+    /// which is what read MathML's `<annotation>` as NISO-STS's.
     pub fn xml_element_to_instance(&self, elem: &Element) -> ParseResult<Instance> {
-        let class_name = self.resolve_class_name(elem.local_name());
+        let (_, class) = self
+            .index()?
+            .root(self.namespace_of(elem), elem.local_name())
+            .map_err(XmlParseError::invalid_structure)?;
+        self.element_as(elem, class)
+    }
+
+    fn index(&self) -> ParseResult<&'a crate::names::ElementIndex> {
+        self.index.ok_or_else(|| {
+            XmlParseError::invalid_structure(
+                "this parser was made without the schema's element index, so it cannot say which element stands where",
+            )
+        })
+    }
+
+    /// `elem` as an instance of `class_name`.
+    fn element_as(&self, elem: &Element, class_name: &str) -> ParseResult<Instance> {
+        let index = self.index()?;
+        let class_name = class_name.to_string();
 
         // Find the schema for this class
         let schema = self
@@ -1022,15 +1151,16 @@ impl<'a> XmlToInstanceParser<'a> {
                 continue;
             }
 
-            let attr_name = if let Some(ref ns) = qname.namespace {
-                // Reverse lookup: find prefix for this namespace URI
-                elem.namespaces
-                    .iter()
-                    .find(|(_, uri)| *uri == ns.as_str())
-                    .map(|(prefix, _)| format!("{}:{}", prefix, qname.local_name))
-                    .unwrap_or_else(|| qname.local_name.clone())
-            } else {
-                qname.local_name.clone()
+            // A namespaced attribute is stored under the prefix the **schema**
+            // has for its namespace. It was looked up among the prefixes the
+            // document happened to bind, so a document that called XLink `xl`
+            // lost every `xl:href` to the check below.
+            let attr_name = match qname.namespace.as_deref() {
+                Some(ns) => match index.prefix_of(ns) {
+                    Some(prefix) => format!("{}:{}", prefix, qname.local_name),
+                    None => qname.local_name.clone(),
+                },
+                None => qname.local_name.clone(),
             };
 
             // Only attributes the class actually declares can be stored.
@@ -1110,20 +1240,34 @@ impl<'a> XmlToInstanceParser<'a> {
             // Child elements in document order, each followed by the text after it
             for (child_at, child_elem) in elem.children.iter().enumerate() {
                 let tail_piece = child_elem.tail.as_deref().and_then(|tail| text_piece(tail, false, Some(child_at) == last_text_at));
-                match self.xml_element_to_instance(child_elem) {
-                    Ok(child_instance) => {
-                        children.push(self.make_element_child(
-                            child_union_schema,
-                            child_elem.local_name(),
-                            child_instance,
-                        ));
-                    }
-                    Err(_) => {
-                        // No schema found for this element's class. This happens for
-                        // simple-type child elements (xs:string, xs:integer, etc.)
-                        // whose types map to XSD primitives rather than TDB classes.
-                        // Capture the text content as a primitive property on the
-                        // TaggedUnion child instance.
+                let union_id = child_union_schema.class_name();
+                let places = index.places(union_id, self.namespace_of(child_elem), child_elem.local_name());
+                if places.is_empty() {
+                    return Err(XmlParseError::invalid_structure(format!(
+                        "`{}` may not hold a `{}`: its schema has no such element there",
+                        elem.qname.to_string(),
+                        child_elem.qname.to_string()
+                    )));
+                }
+                // One place, nearly always. Several where the schema declares
+                // the element there with more than one type: each is tried in
+                // the order the schema wrote them, and the first the content
+                // fits is the one it is.
+                let mut held = None;
+                let mut refused = None;
+                for place in places {
+                    match &place.class {
+                        Some(class) => match self.element_as(child_elem, class) {
+                            Ok(child_instance) => {
+                                held = Some(self.make_element_child(child_union_schema, &place.key, child_instance));
+                                break;
+                            }
+                            Err(e) => {
+                                refused.get_or_insert(e);
+                            }
+                        },
+                        // An element stored as its text alone: its type is a
+                        // datatype, not a class.
                         //
                         // An **empty** one is stored too, as the empty string.
                         // It used to be skipped, which lost the element: a
@@ -1135,13 +1279,20 @@ impl<'a> XmlToInstanceParser<'a> {
                         // cosmetic, because a chunk's element identities are
                         // counted against its elements and a chunk whose
                         // content and ids disagree cannot be opened at all.
-                        let text = child_elem.text.as_deref().unwrap_or("").trim();
-                        children.push(self.make_primitive_child(
-                            child_union_schema,
-                            child_elem.local_name(),
-                            text,
-                        ));
+                        None => {
+                            let text = child_elem.text.as_deref().unwrap_or("").trim();
+                            held = Some(self.make_primitive_child(child_union_schema, &place.key, text));
+                            break;
+                        }
                     }
+                }
+                match (held, refused) {
+                    (Some(child), _) => children.push(child),
+                    // Said, not swallowed: a child that could not be read used
+                    // to be kept as its text, which stored an element's whole
+                    // subtree as a string or not at all.
+                    (None, Some(e)) => return Err(e),
+                    (None, None) => unreachable!("there was at least one place, and each either holds or refuses"),
                 }
                 if let Some(piece) = tail_piece {
                     children.push(self.make_text_child(child_union_schema, &piece));

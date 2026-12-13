@@ -6,6 +6,7 @@
 //! - Validating XML instances
 //! - Parsing XML to TerminusDB instances
 
+use crate::names::{ElementIndex, Names};
 use crate::schema_generator::XsdToSchemaGenerator;
 use crate::schema_model::XsdSchema;
 use crate::xml_parser::{ParseResult, XmlToInstanceParser};
@@ -58,6 +59,14 @@ pub struct XsdModel {
 
     /// Namespace for generated schemas
     namespace: String,
+
+    /// Which element stands where, and as which class. A class's name does
+    /// not say which element an instance of it is, nor in which namespace, so
+    /// both ways between a document and the graph go through this.
+    index: ElementIndex,
+
+    /// The class each name of each entry point is, beside `xsd_schemas`.
+    names: Vec<Names>,
 }
 
 impl XsdModel {
@@ -104,11 +113,32 @@ impl XsdModel {
         let mut all_schemas = Vec::new();
         let mut context = Context::default();
 
-        for xsd in &xsd_schemas {
+        let mut index = ElementIndex::default();
+        let mut names = Vec::new();
+        for (nth, xsd) in xsd_schemas.iter().enumerate() {
             let (ctx, schemas) = generator.generate_with_context(xsd)?;
-            // Use the first XSD's context (they should share namespace for a bundle)
-            if all_schemas.is_empty() {
+            let named = Names::of(xsd)?;
+            index.merge(ElementIndex::of(xsd, &named, &schemas));
+            names.push(named);
+            // The first XSD's namespace is the model's (the entry points of a
+            // bundle share one). The **prefixes** are every entry point's:
+            // a class id carries one, and an id whose prefix the context does
+            // not bind is refused by the server.
+            if nth == 0 {
                 context = ctx;
+            } else {
+                for (prefix, iri) in ctx.prefixes {
+                    match context.prefixes.get(&prefix) {
+                        Some(held) if *held != iri => {
+                            return Err(crate::XsdError::Parsing(format!(
+                                "two entry points of one model bind the prefix `{prefix}` differently: {held} and {iri}"
+                            )));
+                        }
+                        _ => {
+                            context.prefixes.insert(prefix, iri);
+                        }
+                    }
+                }
             }
             all_schemas.extend(schemas);
         }
@@ -124,6 +154,8 @@ impl XsdModel {
             tdb_schemas,
             context,
             namespace,
+            index,
+            names,
         })
     }
 
@@ -164,10 +196,32 @@ impl XsdModel {
         let mut all_schemas = Vec::new();
         let mut context = Context::default();
 
-        for xsd in &xsd_schemas {
+        let mut index = ElementIndex::default();
+        let mut names = Vec::new();
+        for (nth, xsd) in xsd_schemas.iter().enumerate() {
             let (ctx, schemas) = generator.generate_with_context(xsd)?;
-            if all_schemas.is_empty() {
+            let named = Names::of(xsd)?;
+            index.merge(ElementIndex::of(xsd, &named, &schemas));
+            names.push(named);
+            // The first XSD's namespace is the model's (the entry points of a
+            // bundle share one). The **prefixes** are every entry point's:
+            // a class id carries one, and an id whose prefix the context does
+            // not bind is refused by the server.
+            if nth == 0 {
                 context = ctx;
+            } else {
+                for (prefix, iri) in ctx.prefixes {
+                    match context.prefixes.get(&prefix) {
+                        Some(held) if *held != iri => {
+                            return Err(crate::XsdError::Parsing(format!(
+                                "two entry points of one model bind the prefix `{prefix}` differently: {held} and {iri}"
+                            )));
+                        }
+                        _ => {
+                            context.prefixes.insert(prefix, iri);
+                        }
+                    }
+                }
             }
             all_schemas.extend(schemas);
         }
@@ -182,6 +236,8 @@ impl XsdModel {
             tdb_schemas,
             context,
             namespace,
+            index,
+            names,
         })
     }
 
@@ -245,6 +301,11 @@ impl XsdModel {
     /// Get the TerminusDB Context with namespace from XSD target namespace.
     pub fn context(&self) -> &Context {
         &self.context
+    }
+
+    /// Which element stands where, and as which class.
+    pub fn index(&self) -> &ElementIndex {
+        &self.index
     }
 
     /// Consume the model and return just the TerminusDB schemas.
@@ -405,8 +466,7 @@ impl XsdModel {
                 crate::xml_parser::XmlParseError::parse("XML document has no root element")
             })?;
 
-        let element_map = self.element_to_class_map();
-        let parser = XmlToInstanceParser::with_element_mapping(&self.tdb_schemas, element_map);
+        let parser = XmlToInstanceParser::with_index(&self.tdb_schemas, &self.index).reading(xml, root)?;
         let instance = parser.xml_element_to_instance(root)?;
         Ok(vec![instance])
     }
@@ -449,98 +509,35 @@ impl XsdModel {
             .collect()
     }
 
-    /// Build a mapping from XML element names to TerminusDB class names.
+    /// A mapping from an element's **lowercased local name** to a class.
     ///
-    /// This uses the actual XSD element declarations:
-    /// 1. Root elements with named types → map element to type's class
-    /// 2. Root elements with anonymous types → map element to element-named class
-    /// 3. Complex types that track their element_name (anonymous types)
-    ///
-    /// Returns a map of lowercase element names to their TerminusDB class names.
+    /// Lossy by construction, and kept only for the flat, JSON-mediated walk
+    /// ([`parse_xml_to_instances_flat`](Self::parse_xml_to_instances_flat)):
+    /// a local name says neither which namespace an element is in nor where
+    /// it stands, so two elements sharing one are one entry here — the first
+    /// declared. What reads a document for storage is [`index`](Self::index).
     pub fn element_to_class_map(&self) -> std::collections::HashMap<String, String> {
-        use heck::ToPascalCase;
         let mut map = std::collections::HashMap::new();
-
-        for xsd in &self.xsd_schemas {
-            // Map root elements to their types
-            for elem in &xsd.root_elements {
-                let local_name = elem.name.split('}').last().unwrap_or(&elem.name);
-
-                if let Some(type_info) = &elem.type_info {
-                    // Check if this is a named type or anonymous type
-                    if let Some(type_qname) = type_info
-                        .name
-                        .as_ref()
-                        .or(type_info.qualified_name.as_ref())
-                    {
-                        // Named type - use type name
-                        let type_name = type_qname.split('}').last().unwrap_or(type_qname);
-                        let class_name = type_name.to_pascal_case();
-
-                        if self.find_schema(&class_name).is_some() {
-                            map.insert(local_name.to_lowercase(), class_name);
-                        }
-                    } else {
-                        // Anonymous type - use element name as class name
-                        let class_name = local_name.to_pascal_case();
-                        if self.find_schema(&class_name).is_some() {
-                            map.insert(local_name.to_lowercase(), class_name);
-                        }
-                    }
+        for (xsd, names) in self.xsd_schemas.iter().zip(&self.names) {
+            let mut note = |element: &str, type_name: Option<&str>| {
+                let (_, local) = crate::names::split_clark(element);
+                let Some(class) = type_name.and_then(|name| names.class(name)) else { return };
+                if self.find_schema(class).is_some() {
+                    map.entry(local.to_lowercase()).or_insert_with(|| class.to_string());
                 }
+            };
+            for element in &xsd.root_elements {
+                note(&element.name, element.type_info.as_ref().and_then(|info| info.name.as_deref()));
             }
-
-            // Map from complex types that have an element_name (anonymous types)
-            for ct in &xsd.complex_types {
-                if let Some(elem_name) = &ct.element_name {
-                    let local_name = elem_name.split('}').last().unwrap_or(elem_name);
-                    // The class name for anonymous types should be the element name
-                    let class_name = local_name.to_pascal_case();
-
-                    if self.find_schema(&class_name).is_some() {
-                        map.insert(local_name.to_lowercase(), class_name);
-                    }
+            for complex in &xsd.complex_types {
+                if let Some(element) = &complex.element_name {
+                    note(element, Some(&complex.name));
                 }
-
-                // Map child elements to their types (for choice elements and nested types)
-                // This is important for elements like <creditCard> -> CreditCardType
-                // But we must be careful not to override existing mappings because:
-                // 1. Root elements take precedence
-                // 2. Some element names appear with different types in different contexts
-                if let Some(children) = &ct.child_elements {
-                    for child in children {
-                        let child_name = child.name.split('}').last().unwrap_or(&child.name);
-                        let child_key = child_name.to_lowercase();
-
-                        // Skip if already mapped (root elements and earlier mappings take precedence)
-                        if map.contains_key(&child_key) {
-                            continue;
-                        }
-
-                        // Skip XSD primitive types - they don't need class mappings
-                        if child
-                            .element_type
-                            .contains("http://www.w3.org/2001/XMLSchema")
-                        {
-                            continue;
-                        }
-
-                        let type_name = child
-                            .element_type
-                            .split('}')
-                            .last()
-                            .unwrap_or(&child.element_type);
-                        let class_name = type_name.to_pascal_case();
-
-                        // Only add if we have a schema for this type
-                        if self.find_schema(&class_name).is_some() {
-                            map.insert(child_key, class_name);
-                        }
-                    }
+                for child in complex.child_elements.as_deref().unwrap_or_default() {
+                    note(&child.name, Some(child.own_type.as_deref().unwrap_or(&child.element_type)));
                 }
             }
         }
-
         map
     }
 }

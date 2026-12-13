@@ -117,8 +117,16 @@ pub struct XsdComplexType {
     /// True if this is an anonymous inline type definition
     #[serde(default)]
     pub is_anonymous: bool,
-    /// For anonymous types, the element name this type is defined within
+    /// For anonymous types, the element this type is declared on, in Clark
+    /// notation: the name a **document** uses, so an unqualified local element
+    /// has no namespace here even where its declaring schema has one.
     pub element_name: Option<String>,
+    /// For the anonymous type of a **local** element, what the element is
+    /// declared in — the named group, complex type or element around it. It is
+    /// what tells two local declarations of one name apart (MathML declares
+    /// `<semantics>` in three groups, with three content models).
+    #[serde(default)]
+    pub declared_in: Option<String>,
     /// Base type for extension/restriction (XSD inheritance)
     pub base_type: Option<String>,
     /// True if this type has mixed content (text + elements)
@@ -176,6 +184,14 @@ pub struct ChildElement {
     pub name: String,
     #[serde(rename = "type")]
     pub element_type: String,
+    /// The complex type this element is declared with **itself**, where it
+    /// has one — as distinct from [`element_type`](Self::element_type), which
+    /// is the range its parent holds it in and may be a base of this.
+    /// `<title>` declared as an anonymous extension of `title.class` is held
+    /// as a `title.class` and *is* a `title`: an instance has to be typed as
+    /// the second.
+    #[serde(default)]
+    pub own_type: Option<String>,
     pub min_occurs: Option<u32>,
     #[serde(default, deserialize_with = "cardinality_option_de::deserialize")]
     pub max_occurs: Option<Cardinality>,
@@ -194,6 +210,258 @@ pub enum Restriction {
     MaxInclusive { value: String },
     MinExclusive { value: String },
     MaxExclusive { value: String },
+}
+
+
+/// Marks a reference to an anonymous complex type that has no name yet.
+///
+/// An anonymous type's identity is its **declaration**, and a name cannot
+/// stand for that: two local elements called `semantics` with two content
+/// models are two types. So until every declaration has been seen, a type is
+/// referred to by the address of the declaration itself, and
+/// [`XsdSchema::name_anonymous_types`] gives each a name once it can tell
+/// which of them share one. The marker is a control character, which no XML
+/// name can contain.
+const ANONYMOUS: char = '\u{1}';
+
+/// Separates an anonymous type's element name from what says which declaration
+/// of that name it is (`semantics@semantics-ci`). No NCName contains it, so a
+/// name carrying one can never be a name the XSD wrote.
+pub const DECLARATION: char = '@';
+
+/// What `@` is followed by where an element's anonymous type would otherwise
+/// share its name with a named type: XSD keeps types and elements in two
+/// symbol spaces, and a class name has only one. Nothing — `{ns}foo@` — because
+/// anything else could be the name of a place a declaration stands in.
+pub const ELEMENT_SPACE: &str = "";
+
+fn clark(namespace: Option<&str>, local: &str) -> String {
+    match namespace {
+        Some(ns) => format!("{{{ns}}}{local}"),
+        None => local.to_string(),
+    }
+}
+
+/// The not-yet-named reference to `ct`, with the name to fall back on.
+fn anonymous(ct: &Arc<RustComplexType>, fallback: &str) -> String {
+    format!("{ANONYMOUS}{:x}{ANONYMOUS}{fallback}", Arc::as_ptr(ct) as usize)
+}
+
+/// The two halves of [`anonymous`], if `name` is one.
+fn as_anonymous(name: &str) -> Option<(&str, &str)> {
+    name.strip_prefix(ANONYMOUS)?.split_once(ANONYMOUS)
+}
+
+/// A schema document of a bundle being read, and the bundle's entry schema.
+///
+/// Reads as the document itself. The entry is there for what a module may
+/// take from the schema that imports it: see the group lookup in
+/// `extract_group_children_with_full_context`.
+#[derive(Clone, Copy)]
+struct In<'s> {
+    schema: &'s RustXsdSchema,
+    entry: &'s RustXsdSchema,
+}
+
+impl std::ops::Deref for In<'_> {
+    type Target = RustXsdSchema;
+    fn deref(&self) -> &RustXsdSchema {
+        self.schema
+    }
+}
+
+impl XsdSchema {
+    /// The anonymous type of `element`, declared in `schema`, as a complex
+    /// type that is yet to be named.
+    ///
+    /// **The namespace is the declaring schema document's**, and that is the
+    /// whole of conflation 3: an anonymous type was named after its element's
+    /// *local* name and so carried no namespace at all, though the element is
+    /// declared in a document with a `targetNamespace`. An unqualified local
+    /// element has no namespace as an element and is still declared *in* one.
+    fn anonymous_type(
+        element: &xmlschema::namespaces::QName,
+        ct: &Arc<RustComplexType>,
+        schema: In<'_>,
+        declared_in: Option<&str>,
+    ) -> XsdComplexType {
+        let declaring = element.namespace.as_deref().or(schema.target_namespace.as_deref());
+        let name = anonymous(ct, &clark(declaring, &element.local_name));
+        let mut complex = Self::extract_complex_type(&name, ct, schema);
+        complex.is_anonymous = true;
+        complex.element_name = Some(element.to_string());
+        complex.declared_in = declared_in.map(str::to_string);
+        complex
+    }
+
+    /// Give every anonymous type its name, and write that name wherever the
+    /// type was referred to.
+    ///
+    /// One declaration of a name is called by it (`{ns}table`). Several
+    /// declarations of one name that say **the same thing** share it — which
+    /// is the legitimate collapse, made here where "the same" can still be
+    /// read off the declaration. Several that say different things are named
+    /// apart by where each is declared (`{ns}semantics@semantics-ci`), and two
+    /// that cannot be told apart even so are refused. A name a **named type**
+    /// already has is not taken either: the element's type becomes
+    /// `{ns}foo@`, because a type `foo` and an element `foo` are
+    /// unrelated in XSD.
+    fn name_anonymous_types(
+        root_elements: &mut [XsdElement],
+        complex_types: &mut Vec<XsdComplexType>,
+        simple_types: &[XsdSimpleType],
+    ) -> crate::Result<()> {
+        use std::collections::{BTreeMap, HashMap, HashSet};
+
+        // One complex type per declaration. A group reached through several
+        // references gives the same declaration several times; the one kept
+        // is the one that says most exactly where it is declared.
+        let mut kept: HashMap<String, usize> = HashMap::new();
+        let mut unique: Vec<XsdComplexType> = Vec::new();
+        for complex in complex_types.drain(..) {
+            if as_anonymous(&complex.name).is_none() {
+                unique.push(complex);
+                continue;
+            }
+            match kept.get(&complex.name) {
+                None => {
+                    kept.insert(complex.name.clone(), unique.len());
+                    unique.push(complex);
+                }
+                Some(&at) => {
+                    let held = &mut unique[at];
+                    let better = match (&held.declared_in, &complex.declared_in) {
+                        (Some(held), Some(new)) => new < held,
+                        // Reached as a global declaration: that is what it is.
+                        (Some(_), None) => true,
+                        (None, _) => false,
+                    };
+                    if better {
+                        held.declared_in = complex.declared_in;
+                    }
+                }
+            }
+        }
+        *complex_types = unique;
+
+        let named: HashSet<String> = complex_types
+            .iter()
+            .filter(|ct| as_anonymous(&ct.name).is_none())
+            .map(|ct| ct.name.clone())
+            .chain(simple_types.iter().map(|st| st.name.clone()))
+            .collect();
+
+        // What a declaration says, with its own name left out: two that are
+        // equal here are one type under two addresses.
+        let says = |ct: &XsdComplexType| -> String {
+            serde_json::json!([
+                ct.content_model, ct.attributes, ct.child_elements, ct.base_type, ct.mixed, ct.has_simple_content
+            ])
+            .to_string()
+        };
+
+        let mut by_name: BTreeMap<String, Vec<&XsdComplexType>> = BTreeMap::new();
+        for ct in complex_types.iter() {
+            if let Some((_, wanted)) = as_anonymous(&ct.name) {
+                by_name.entry(wanted.to_string()).or_default().push(ct);
+            }
+        }
+
+        let mut names: HashMap<String, String> = HashMap::new();
+        for (wanted, declarations) in &by_name {
+            let mut readings: BTreeMap<String, Vec<&XsdComplexType>> = BTreeMap::new();
+            for ct in declarations {
+                readings.entry(says(ct)).or_default().push(ct);
+            }
+            let plain = if named.contains(wanted.as_str()) {
+                format!("{wanted}{DECLARATION}{ELEMENT_SPACE}")
+            } else {
+                wanted.clone()
+            };
+            if readings.len() == 1 {
+                for ct in declarations {
+                    names.insert(ct.name.clone(), plain.clone());
+                }
+                continue;
+            }
+            let mut taken: BTreeMap<String, &str> = BTreeMap::new();
+            for (reading, same) in &readings {
+                // The global declaration is the element's own; a local one is
+                // named after the smallest place it is declared in, so the
+                // name does not depend on the order anything was visited in.
+                let name = if same.iter().any(|ct| ct.declared_in.is_none()) {
+                    plain.clone()
+                } else {
+                    let place = same.iter().filter_map(|ct| ct.declared_in.as_deref()).min().expect("no declaration here is global");
+                    format!("{wanted}{DECLARATION}{place}")
+                };
+                if let Some(other) = taken.insert(name.clone(), reading) {
+                    return Err(crate::XsdError::ConflictingSchema {
+                        name: name.clone(),
+                        reason: "two declarations of this element have different anonymous types and nothing tells them apart: they are declared in the same place".to_string(),
+                        first: other.to_string(),
+                        second: reading.clone(),
+                    });
+                }
+                for ct in same {
+                    names.insert(ct.name.clone(), name.clone());
+                }
+            }
+        }
+
+        // A reference to a declaration nothing collected falls back on the
+        // name it would have had: it then names a class that does not exist,
+        // which the server says, rather than somebody else's class.
+        let resolve = |name: &mut String| {
+            if let Some((_, fallback)) = as_anonymous(name) {
+                *name = match names.get(name.as_str()) {
+                    Some(given) => given.clone(),
+                    None if named.contains(fallback) => format!("{fallback}{DECLARATION}{ELEMENT_SPACE}"),
+                    None => fallback.to_string(),
+                };
+            }
+        };
+        let resolve_children = |children: &mut Option<Vec<ChildElement>>| {
+            for child in children.iter_mut().flatten() {
+                resolve(&mut child.element_type);
+                if let Some(own) = child.own_type.as_mut() {
+                    resolve(own);
+                }
+            }
+        };
+        let mut renamed: Vec<(String, String)> = Vec::new();
+        for ct in complex_types.iter() {
+            if as_anonymous(&ct.name).is_some() {
+                let mut name = ct.name.clone();
+                resolve(&mut name);
+                renamed.push((ct.name.clone(), name));
+            }
+        }
+        drop(by_name);
+        for ct in complex_types.iter_mut() {
+            resolve_children(&mut ct.child_elements);
+        }
+        for element in root_elements.iter_mut() {
+            if let Some(info) = element.type_info.as_mut() {
+                for name in [info.name.as_mut(), info.qualified_name.as_mut()].into_iter().flatten() {
+                    resolve(name);
+                }
+                resolve_children(&mut info.child_elements);
+            }
+        }
+        let renamed: HashMap<String, String> = renamed.into_iter().collect();
+        for ct in complex_types.iter_mut() {
+            if let Some(name) = renamed.get(&ct.name) {
+                ct.name = name.clone();
+                ct.qualified_name = name.clone();
+            }
+        }
+        // Declarations that say the same thing now carry one name: one of
+        // them is the type.
+        let mut seen: HashSet<String> = HashSet::new();
+        complex_types.retain(|ct| !ct.is_anonymous || seen.insert(ct.name.clone()));
+        Ok(())
+    }
 }
 
 impl XsdSchema {
@@ -220,7 +488,8 @@ impl XsdSchema {
     }
 
     /// Convert a parsed Rust schema to our representation, including imported schemas
-    fn from_rust_schema_with_imports(schema: &RustXsdSchema, path: &Path) -> crate::Result<Self> {
+    fn from_rust_schema_with_imports(entry: &RustXsdSchema, path: &Path) -> crate::Result<Self> {
+        let schema = In { schema: entry, entry };
         let target_namespace = schema.target_namespace.clone();
         let schema_location = Some(path.to_string_lossy().to_string());
         let element_form_default = Some(match schema.element_form_default {
@@ -256,11 +525,7 @@ impl XsdSchema {
         for (qname, elem) in schema.elements() {
             if let xmlschema::validators::ElementType::Complex(ct) = &elem.element_type {
                 if ct.name.is_none() {
-                    let elem_name = &qname.local_name;
-                    let mut complex = Self::extract_complex_type(elem_name, ct, schema);
-                    complex.is_anonymous = true;
-                    complex.element_name = Some(elem_name.to_string());
-                    complex_types.push(complex);
+                    complex_types.push(Self::anonymous_type(qname, ct, schema, None));
                 }
             }
         }
@@ -275,6 +540,7 @@ impl XsdSchema {
         for (_ns, import) in &schema.imports {
             // Use the already-loaded schema if available
             if let Some(imported_schema) = &import.schema {
+                let imported_schema = In { schema: imported_schema, entry };
                 // Extract elements from imported schema
                 for (qname, elem) in imported_schema.elements() {
                     let element = Self::extract_element(&qname.to_string(), elem, imported_schema);
@@ -300,26 +566,25 @@ impl XsdSchema {
                 for (qname, elem) in imported_schema.elements() {
                     if let xmlschema::validators::ElementType::Complex(ct) = &elem.element_type {
                         if ct.name.is_none() {
-                            let elem_name = &qname.local_name;
-                            let mut complex =
-                                Self::extract_complex_type(elem_name, ct, imported_schema);
-                            complex.is_anonymous = true;
-                            complex.element_name = Some(elem_name.to_string());
-                            complex_types.push(complex);
+                            complex_types.push(Self::anonymous_type(qname, ct, imported_schema, None));
                         }
                     }
                 }
 
-                Self::collect_anonymous_text_types(imported_schema, &mut complex_types);
-
                 // Extract LOCAL elements from groups
                 // Some schemas (like MathML) define elements inside groups, not as global elements
                 // e.g., the `semantics` element is defined inside the `semantics` group
+                //
+                // Before the text types below, which reach the same local
+                // declarations through whatever refers to their group: a
+                // declaration is named by where it is declared.
                 Self::extract_local_elements_from_groups(
                     imported_schema,
                     &mut root_elements,
                     &mut complex_types,
                 );
+
+                Self::collect_anonymous_text_types(imported_schema, &mut complex_types);
             }
         }
 
@@ -342,6 +607,8 @@ impl XsdSchema {
 
         // Collect namespace prefix→URI mappings from the XSD's xmlns: declarations
         let namespace_prefixes = schema.source.namespaces.clone();
+
+        Self::name_anonymous_types(&mut root_elements, &mut complex_types, &simple_types)?;
 
         Ok(Self {
             target_namespace,
@@ -383,9 +650,9 @@ impl XsdSchema {
     fn extract_element(
         qname: &str,
         elem: &Arc<xmlschema::validators::XsdElement>,
-        schema: &RustXsdSchema,
+        schema: In<'_>,
     ) -> XsdElement {
-        let type_info = Self::extract_element_type(&elem.element_type, schema);
+        let type_info = Self::extract_element_type(qname, &elem.element_type, schema);
 
         XsdElement {
             name: qname.to_string(),
@@ -426,13 +693,14 @@ impl XsdSchema {
     /// class. The first collected wins (the generator deduplicates by name). Naming
     /// them apart would put a new kind of name into every generated schema, which is
     /// a decision on its own.
-    fn collect_anonymous_text_types(schema: &RustXsdSchema, complex_types: &mut Vec<XsdComplexType>) {
+    fn collect_anonymous_text_types(schema: In<'_>, complex_types: &mut Vec<XsdComplexType>) {
         use xmlschema::validators::complex_types::ComplexContent;
         use xmlschema::validators::groups::GroupParticle;
 
         fn walk(
             particles: &[GroupParticle],
-            schema: &RustXsdSchema,
+            schema: In<'_>,
+            owner: &str,
             found: &mut Vec<XsdComplexType>,
             depth: usize,
         ) {
@@ -452,13 +720,9 @@ impl XsdSchema {
                         if !(ct.has_simple_content() && ct.attributes.iter_attributes().next().is_some()) {
                             continue;
                         }
-                        let elem_name = &ep.name.local_name;
-                        let mut complex = XsdSchema::extract_complex_type(elem_name, ct, schema);
-                        complex.is_anonymous = true;
-                        complex.element_name = Some(elem_name.to_string());
-                        found.push(complex);
+                        found.push(XsdSchema::anonymous_type(&ep.name, ct, schema, Some(owner)));
                     }
-                    GroupParticle::Group(nested) => walk(&nested.particles, schema, found, depth + 1),
+                    GroupParticle::Group(nested) => walk(&nested.particles, schema, owner, found, depth + 1),
                     // A wildcard declares no element, so it holds no such type.
                     GroupParticle::Any(_) => {}
                 }
@@ -468,37 +732,40 @@ impl XsdSchema {
         let mut found = Vec::new();
         let models = schema
             .types()
-            .filter_map(|(_, global)| match global {
-                xmlschema::validators::GlobalType::Complex(ct) => Some(ct.clone()),
+            .filter_map(|(name, global)| match global {
+                xmlschema::validators::GlobalType::Complex(ct) => Some((name.local_name.clone(), ct.clone())),
                 xmlschema::validators::GlobalType::Simple(_) => None,
             })
-            .chain(schema.elements().filter_map(|(_, elem)| match &elem.element_type {
-                xmlschema::validators::ElementType::Complex(ct) => Some(ct.clone()),
+            .chain(schema.elements().filter_map(|(name, elem)| match &elem.element_type {
+                xmlschema::validators::ElementType::Complex(ct) => Some((name.local_name.clone(), ct.clone())),
                 _ => None,
             }));
-        for ct in models {
+        for (owner, ct) in models {
             if let ComplexContent::Group(group) = &ct.content {
-                walk(&group.particles, schema, &mut found, 0);
+                walk(&group.particles, schema, &owner, &mut found, 0);
             }
         }
-        for complex in found {
-            if !complex_types.iter().any(|known| known.name == complex.name) {
-                complex_types.push(complex);
-            }
-        }
+        // Each is the declaration it is; `name_anonymous_types` keeps one per
+        // declaration and names it by the smallest place it was reached from.
+        complex_types.extend(found);
     }
 
     fn extract_local_elements_from_groups(
-        schema: &RustXsdSchema,
+        schema: In<'_>,
         root_elements: &mut Vec<XsdElement>,
         complex_types: &mut Vec<XsdComplexType>,
     ) {
         use xmlschema::validators::groups::GroupParticle;
 
-        // Helper to recursively extract local elements from group particles
+        // Helper to recursively extract local elements from group particles.
+        //
+        // A local element is declared in exactly one named group, and that is
+        // the place it is named by (`group`); reaching it again through a
+        // reference from another group is the same declaration.
         fn extract_from_particles(
             particles: &[GroupParticle],
-            schema: &RustXsdSchema,
+            schema: In<'_>,
+            group: &str,
             root_elements: &mut Vec<XsdElement>,
             complex_types: &mut Vec<XsdComplexType>,
         ) {
@@ -517,21 +784,22 @@ impl XsdSchema {
                                 &elem.element_type
                             {
                                 if ct.name.is_none() {
-                                    let elem_name = &ep.name.local_name;
-                                    let mut complex =
-                                        XsdSchema::extract_complex_type(elem_name, ct, schema);
-                                    complex.is_anonymous = true;
-                                    complex.element_name = Some(elem_name.to_string());
-                                    complex_types.push(complex);
+                                    complex_types.push(XsdSchema::anonymous_type(&ep.name, ct, schema, Some(group)));
                                 }
                             }
                         }
                     }
                     GroupParticle::Group(nested_group) => {
-                        // Recursively process nested groups
+                        // A reference to another named group is that group's
+                        // declarations, not this one's: it is visited under
+                        // its own name. An inline compositor is this group's.
+                        if nested_group.group_ref.is_some() {
+                            continue;
+                        }
                         extract_from_particles(
                             &nested_group.particles,
                             schema,
+                            group,
                             root_elements,
                             complex_types,
                         );
@@ -543,16 +811,21 @@ impl XsdSchema {
             }
         }
 
-        // Iterate over all groups in the schema
-        for (_qname, group) in schema.groups() {
-            extract_from_particles(&group.particles, schema, root_elements, complex_types);
+        // Iterate over all groups in the schema, in the order of their names:
+        // the schema's own map has no order, and what is generated from this
+        // must not depend on one.
+        let mut groups: Vec<_> = schema.groups().collect();
+        groups.sort_by(|(a, _), (b, _)| a.to_string().cmp(&b.to_string()));
+        for (qname, group) in groups {
+            extract_from_particles(&group.particles, schema, &qname.local_name, root_elements, complex_types);
         }
     }
 
     /// Extract type information from an element type
     fn extract_element_type(
+        element: &str,
         elem_type: &xmlschema::validators::ElementType,
-        schema: &RustXsdSchema,
+        schema: In<'_>,
     ) -> XsdTypeInfo {
         match elem_type {
             xmlschema::validators::ElementType::Complex(ct) => {
@@ -560,9 +833,17 @@ impl XsdSchema {
                     Self::extract_content_model(&ct.content, schema);
                 let attributes = Self::extract_attributes(&ct.attributes);
 
+                // An anonymous type is named by its declaration, resolved in
+                // `name_anonymous_types`; it is usually the element's own name
+                // and not always, which is why it is said here and not left
+                // for a reader to assume.
+                let name = match &ct.name {
+                    Some(name) => name.to_string(),
+                    None => anonymous(ct, element),
+                };
                 XsdTypeInfo {
-                    name: ct.name.as_ref().map(|q| q.to_string()),
-                    qualified_name: ct.name.as_ref().map(|q| q.to_string()),
+                    name: Some(name.clone()),
+                    qualified_name: Some(name),
                     category: "XsdComplexType".to_string(),
                     is_complex: true,
                     is_simple: false,
@@ -598,7 +879,7 @@ impl XsdSchema {
     fn extract_complex_type(
         qname: &str,
         ct: &Arc<RustComplexType>,
-        schema: &RustXsdSchema,
+        schema: In<'_>,
     ) -> XsdComplexType {
         let (child_elements, content_model) = Self::extract_content_model(&ct.content, schema);
         let attributes = Self::extract_attributes(&ct.attributes);
@@ -621,6 +902,7 @@ impl XsdSchema {
             child_elements: Some(child_elements),
             is_anonymous: false,
             element_name: None,
+            declared_in: None,
             base_type,
             mixed,
             has_simple_content,
@@ -630,7 +912,7 @@ impl XsdSchema {
     /// Extract content model (child elements and model type)
     fn extract_content_model(
         content: &ComplexContent,
-        schema: &RustXsdSchema,
+        schema: In<'_>,
     ) -> (Vec<ChildElement>, Option<String>) {
         match content {
             ComplexContent::Group(group) => {
@@ -658,7 +940,7 @@ impl XsdSchema {
     fn extract_group_children_with_context(
         group: &Arc<XsdGroup>,
         parent_optional: bool,
-        schema: &RustXsdSchema,
+        schema: In<'_>,
     ) -> Vec<ChildElement> {
         Self::extract_group_children_with_full_context(group, parent_optional, None, schema)
     }
@@ -668,7 +950,7 @@ impl XsdSchema {
         group: &Arc<XsdGroup>,
         parent_optional: bool,
         parent_max_occurs: Option<&Cardinality>,
-        schema: &RustXsdSchema,
+        schema: In<'_>,
     ) -> Vec<ChildElement> {
         let mut children = Vec::new();
 
@@ -692,19 +974,29 @@ impl XsdSchema {
 
         // If this group is a reference to another group (xs:group ref="..."),
         // resolve it and use the referenced group's particles
-        let particles: &Vec<GroupParticle> = if let Some(ref group_ref) = group.group_ref {
-            // Look up the referenced group in the schema
-            if let Some((_qname, referenced_group)) = schema.groups().find(|(qname, _)| {
+        //
+        // The group is looked for in the schema document being read and then
+        // in the **bundle's entry schema**. A module of another namespace may
+        // refer to a group of the schema that imports it — NISO-STS's CALS
+        // module takes the whole content model of `oasis:table`, `tgroup`,
+        // `row` and `entry` from groups the main schema declares in no
+        // namespace — and read against the module alone such a reference
+        // found nothing, so every CALS element was extracted as holding
+        // nothing at all. What the group holds is then the entry schema's to
+        // resolve, since that is where it is declared.
+        let (particles, schema): (&Vec<GroupParticle>, In<'_>) = if let Some(ref group_ref) = group.group_ref {
+            fn named<'s>(schema: &'s RustXsdSchema, local: &str) -> Option<&'s Arc<XsdGroup>> {
                 // Match by local name (group_ref may or may not have namespace)
-                qname.local_name == group_ref.local_name
-            }) {
-                &referenced_group.particles
-            } else {
+                schema.groups().find(|(qname, _)| qname.local_name == local).map(|(_, group)| group)
+            }
+            match (named(schema.schema, &group_ref.local_name), named(schema.entry, &group_ref.local_name)) {
+                (Some(referenced), _) => (&referenced.particles, schema),
+                (None, Some(referenced)) => (&referenced.particles, In { schema: schema.entry, entry: schema.entry }),
                 // Group reference not found, use this group's particles (likely empty)
-                &group.particles
+                (None, None) => (&group.particles, schema),
             }
         } else {
-            &group.particles
+            (&group.particles, schema)
         };
 
         for particle in particles {
@@ -718,6 +1010,7 @@ impl XsdSchema {
                     // 2. Global element lookup via element_ref or name
                     // 3. Error if not found (only xs:any should map to anyType)
                     let element_type = Self::resolve_element_type(ep, schema);
+                    let own_type = Self::own_type(ep, schema);
 
                     // Effective minOccurs: if parent is optional, this is optional
                     let effective_min = if is_optional { 0 } else { ep.occurs.min };
@@ -738,6 +1031,7 @@ impl XsdSchema {
                     children.push(ChildElement {
                         name,
                         element_type,
+                        own_type,
                         min_occurs: Some(effective_min),
                         max_occurs: Some(effective_max),
                     });
@@ -756,6 +1050,7 @@ impl XsdSchema {
                     children.push(ChildElement {
                         name: "##any".to_string(),
                         element_type: "xs:anyType".to_string(),
+                        own_type: None,
                         min_occurs: Some(0),
                         max_occurs: Some(Cardinality::Unbounded),
                     });
@@ -776,7 +1071,7 @@ impl XsdSchema {
     /// Returns an error marker if element cannot be resolved.
     fn resolve_element_type(
         ep: &xmlschema::validators::groups::ElementParticle,
-        schema: &RustXsdSchema,
+        schema: In<'_>,
     ) -> String {
         // Try local element declaration first
         if let Some(elem) = ep.element() {
@@ -798,6 +1093,27 @@ impl XsdSchema {
         // Element not found - this is an error condition
         // Mark with special prefix so we can detect unresolved elements
         format!("UNRESOLVED:{}", ep.name.to_string())
+    }
+
+    /// The complex type the element of a particle is declared with itself.
+    /// See [`ChildElement::own_type`].
+    fn own_type(
+        ep: &xmlschema::validators::groups::ElementParticle,
+        schema: In<'_>,
+    ) -> Option<String> {
+        let elem = ep
+            .element()
+            .or_else(|| ep.element_ref.as_ref().and_then(|name| schema.lookup_element(name)))
+            .or_else(|| schema.lookup_element(&ep.name))?;
+        match &elem.element_type {
+            xmlschema::validators::ElementType::Complex(ct) => Some(match &ct.name {
+                Some(name) => name.to_string(),
+                None => anonymous(ct, &elem.name.to_string()),
+            }),
+            // A simple type is a value and `xs:anyType` is anything: neither
+            // is a class an instance could be typed as.
+            xmlschema::validators::ElementType::Simple(_) | xmlschema::validators::ElementType::Any => None,
+        }
     }
 
     /// Extract type information from an XsdElement
@@ -835,7 +1151,7 @@ impl XsdSchema {
                 // save. An anonymous simpleContent type with no attributes keeps being
                 // stored as its text, because there is nothing else in it to lose.
                 if ct.has_simple_content() && ct.attributes.iter_attributes().next().is_some() {
-                    return elem.name.local_name.clone();
+                    return anonymous(ct, &elem.name.to_string());
                 }
                 // For anonymous types, check if they extend a named base type
                 // This is common in DITA where <xs:element name="title"> has an inline
@@ -846,7 +1162,11 @@ impl XsdSchema {
                 // Anonymous type with no base - use the element's own name as the type reference.
                 // We generate a TerminusDB schema class for each global element with an anonymous
                 // complex type, so the element name (PascalCased) is the correct type reference.
-                elem.name.local_name.clone()
+                //
+                // Referred to by the declaration and not by the name, which
+                // `name_anonymous_types` resolves: two local elements of one
+                // name are two types.
+                anonymous(ct, &elem.name.to_string())
             }
             xmlschema::validators::ElementType::Any => "xs:anyType".to_string(),
         }
@@ -1005,6 +1325,20 @@ impl Cardinality {
 
     pub fn is_single(&self) -> bool {
         matches!(self, Cardinality::Number(1))
+    }
+}
+
+impl XsdSimpleType {
+    /// Whether a schema is generated for this type: an enumeration is an
+    /// `Enum` and a union a `TaggedUnion`, and every other simple type is the
+    /// datatype it restricts.
+    pub fn is_generated(&self) -> bool {
+        (self.variety == Some(SimpleTypeVariety::Union) && self.member_types.is_some())
+            || self
+                .restrictions
+                .iter()
+                .flatten()
+                .any(|restriction| matches!(restriction, Restriction::Enumeration { .. }))
     }
 }
 

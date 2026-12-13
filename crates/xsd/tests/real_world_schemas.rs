@@ -250,7 +250,10 @@ fn test_niso_sts_schema_properties() {
                 // Class should either be an XSD type, sys: type, or PascalCase
                 if !prop.class.starts_with("xsd:") && !prop.class.starts_with("sys:") {
                     // Custom type should be PascalCase (first char uppercase)
-                    let first_char = prop.class.chars().next().unwrap();
+                    // The name after a class prefix, where the class is of
+                    // another namespace than the bundle's own.
+                    let local = prop.class.rsplit(':').next().unwrap();
+                    let first_char = local.chars().next().unwrap();
                     assert!(
                         first_char.is_uppercase(),
                         "Custom type {} should be PascalCase in {}.{}",
@@ -276,21 +279,30 @@ fn test_dita_directory_generation() {
 
     let mut generator = XsdToSchemaGenerator::new();
 
-    // This tests the entry point detection and directory parsing
-    let schemas = generator
+    // DITA's base directory holds several **shells**, each a schema of its own
+    // that redefines the shared types its own way: `basetopic.xsd` allows
+    // `searchtitle` a `<ph>` and `basemap.xsd` does not. Generated together
+    // they give one class name two definitions, and that is refused by name.
+    // It used to be answered by merging the two into a class neither schema
+    // declares; a shell is a schema, and is generated on its own.
+    let refused = generator
         .generate_from_directory(&dita_dir, None::<&str>)
-        .expect("Failed to generate from DITA directory");
+        .expect_err("two shells defining one class differently are not one schema");
+    match refused {
+        terminusdb_xsd::XsdError::ConflictingSchema { name, .. } => {
+            assert!(!name.is_empty(), "the refusal names the class");
+            println!("refused, naming {name}");
+        }
+        other => panic!("refused for another reason than a conflicting class: {other}"),
+    }
 
-    println!(
-        "Generated {} unique schemas from DITA directory",
-        schemas.len()
-    );
-
-    // Should deduplicate common types
-    assert!(
-        schemas.len() > 10,
-        "Should generate schemas from DITA directory"
-    );
+    // Each shell alone is a schema.
+    for shell in ["basetopic.xsd", "basemap.xsd"] {
+        let schemas = XsdToSchemaGenerator::new()
+            .generate_from_entry_points(&[dita_dir.join(shell)], None::<&str>)
+            .unwrap_or_else(|e| panic!("{shell} alone: {e}"));
+        assert!(schemas.len() > 10, "{shell} should generate schemas");
+    }
 }
 
 #[test]

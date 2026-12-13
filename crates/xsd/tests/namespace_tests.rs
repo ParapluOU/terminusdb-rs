@@ -275,13 +275,17 @@ async fn test_insert_schema_with_context() -> anyhow::Result<()> {
 }
 
 #[tokio::test]
-#[ignore = "two XSD namespaces that define the same class names cannot share one \
-TerminusDB database: a database has a single @context/@schema, so a bare @type \
-expands to whichever context is current (the library document ends up typed as \
-http://example.com/book#DocumentTypeChild -> unknown_property_for_type), while a \
-fully qualified @type is refused outright with ascribed_type_not_subsumed because \
-the server matches classes by their context-compressed name. Both routes verified \
-against v12.1.0-rc3. Use one database per namespace."]
+#[ignore = "this inserts two independently generated models into one database, each \
+with its own @context, and a database has one: both write their classes bare, so a bare \
+@type expands against whichever @schema was written last (the library document ends up \
+typed as http://example.com/book#DocumentTypeChild -> unknown_property_for_type). Its \
+earlier conclusion, 'use one database per namespace', was wrong: it tried a bare and a \
+fully qualified @type and never a compressed one. Two namespaces that share class names \
+do share one database when the classes of all but the default one are written with a \
+prefix the @context binds, in the schema and on every instance -- asserted against a \
+real server in tests/tdb_namespaces.rs, and it is what a bundle spanning several \
+namespaces now generates (src/names.rs). What stays impossible is what this test does: \
+two models that each claim the default namespace."]
 async fn test_insert_multiple_namespaces_same_database() -> anyhow::Result<()> {
     let book_path = concat!(
         env!("CARGO_MANIFEST_DIR"),

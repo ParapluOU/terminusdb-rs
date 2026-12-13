@@ -19,6 +19,7 @@ fn main() -> Result<(), Box<dyn std::error::Error>> {
         complex_types: vec![
             // Named complex type with namespace
             XsdComplexType {
+                declared_in: None,
                 name: "{http://example.com/book}personType".to_string(),
                 qualified_name: "{http://example.com/book}personType".to_string(),
                 category: "XsdComplexType".to_string(),
@@ -36,12 +37,14 @@ fn main() -> Result<(), Box<dyn std::error::Error>> {
                 }]),
                 child_elements: Some(vec![
                     ChildElement {
+                        own_type: None,
                         name: "{http://example.com/book}firstName".to_string(),
                         element_type: "{http://www.w3.org/2001/XMLSchema}string".to_string(),
                         min_occurs: Some(1),
                         max_occurs: Some(Cardinality::Number(1)),
                     },
                     ChildElement {
+                        own_type: None,
                         name: "{http://example.com/book}lastName".to_string(),
                         element_type: "{http://www.w3.org/2001/XMLSchema}string".to_string(),
                         min_occurs: Some(1),
@@ -54,6 +57,7 @@ fn main() -> Result<(), Box<dyn std::error::Error>> {
             },
             // Anonymous complex type (subdocument)
             XsdComplexType {
+                declared_in: None,
                 name: "anonymous_book_type".to_string(),
                 qualified_name: "anonymous_book_type".to_string(),
                 category: "XsdComplexType".to_string(),
@@ -71,12 +75,14 @@ fn main() -> Result<(), Box<dyn std::error::Error>> {
                 }]),
                 child_elements: Some(vec![
                     ChildElement {
+                        own_type: None,
                         name: "{http://example.com/book}title".to_string(),
                         element_type: "{http://www.w3.org/2001/XMLSchema}string".to_string(),
                         min_occurs: Some(1),
                         max_occurs: Some(Cardinality::Number(1)),
                     },
                     ChildElement {
+                        own_type: None,
                         name: "{http://example.com/book}author".to_string(),
                         element_type: "{http://example.com/book}personType".to_string(),
                         min_occurs: Some(1),

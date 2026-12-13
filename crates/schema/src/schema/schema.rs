@@ -15,31 +15,36 @@ use std::io::Write;
 /// Helper function to namespace-qualify class references in property values.
 /// This prefixes class references with the namespace when they're not already
 /// fully qualified (xsd:*, sys:*, or already start with http).
+/// A class name, written in full against `namespace` — unless it already says
+/// which namespace it is in.
+///
+/// A name says so in two ways. It is an IRI (`http…`), or it is **compressed**:
+/// `prefix:Local`, resolved by the server against a prefix the database's
+/// `@context` declares. That second form is how a class of another namespace
+/// is named (`mml-class:Annotation`), and how a datatype always was
+/// (`xsd:string`, `sys:JSON`); qualifying one with the holder's namespace
+/// would make an IRI out of the two that names nothing. A bare name is in the
+/// default namespace, which is `namespace`.
+fn in_namespace(namespace: &str, name: &str) -> String {
+    if name.contains(':') {
+        name.to_string()
+    } else {
+        format!("{}{}", namespace, name)
+    }
+}
+
 fn namespace_property_value(namespace: &str, value: &Value) -> Value {
     match value {
         // Simple string class reference like "PersonType" -> "http://ns#PersonType"
-        Value::String(s) => {
-            if s.starts_with("xsd:") || s.starts_with("sys:") || s.starts_with("http") {
-                value.clone()
-            } else {
-                Value::String(format!("{}{}", namespace, s))
-            }
-        }
+        Value::String(s) => Value::String(in_namespace(namespace, s)),
         // Complex property like {"@type": "Optional", "@class": "PersonType"}
         Value::Object(obj) => {
             let mut new_obj = obj.clone();
-            if let Some(class_val) = obj.get("@class") {
-                if let Value::String(class_str) = class_val {
-                    if !class_str.starts_with("xsd:")
-                        && !class_str.starts_with("sys:")
-                        && !class_str.starts_with("http")
-                    {
-                        new_obj.insert(
-                            "@class".to_string(),
-                            Value::String(format!("{}{}", namespace, class_str)),
-                        );
-                    }
-                }
+            if let Some(Value::String(class_str)) = obj.get("@class") {
+                new_obj.insert(
+                    "@class".to_string(),
+                    Value::String(in_namespace(namespace, class_str)),
+                );
             }
             Value::Object(new_obj)
         }
@@ -608,7 +613,7 @@ impl Schema {
     /// Example: "http://example.com/book#DocumentType" or just "DocumentType"
     pub fn full_class_uri(&self) -> String {
         if let Some(ns) = self.namespace_base() {
-            format!("{}{}", ns, self.class_name())
+            in_namespace(ns, self.class_name())
         } else {
             self.class_name().clone()
         }
@@ -670,7 +675,7 @@ impl Schema {
 
                 // Use fully-qualified ID if namespace is present
                 if let Some(ns) = namespace {
-                    map.insert("@id".to_string(), format!("{}{}", ns, id).into());
+                    map.insert("@id".to_string(), in_namespace(ns, id).into());
                 } else {
                     map.insert("@id".to_string(), id.clone().into());
                 }
@@ -706,11 +711,7 @@ impl Schema {
                         .iter()
                         .map(|s| {
                             if let Some(ns) = namespace {
-                                if !s.starts_with("http") {
-                                    Value::String(format!("{}{}", ns, s))
-                                } else {
-                                    Value::String(s.clone())
-                                }
+                                Value::String(in_namespace(ns, s))
                             } else {
                                 Value::String(s.clone())
                             }
@@ -748,7 +749,7 @@ impl Schema {
 
                 // Use fully-qualified ID if namespace is present
                 if let Some(ns) = namespace {
-                    map.insert("@id".to_string(), format!("{}{}", ns, id).into());
+                    map.insert("@id".to_string(), in_namespace(ns, id).into());
                 } else {
                     map.insert("@id".to_string(), id.clone().into());
                 }
@@ -801,7 +802,7 @@ impl Schema {
 
                 // Use fully-qualified ID if namespace is present
                 if let Some(ns) = namespace {
-                    map.insert("@id".to_string(), format!("{}{}", ns, id).into());
+                    map.insert("@id".to_string(), in_namespace(ns, id).into());
                 } else {
                     map.insert("@id".to_string(), id.clone().into());
                 }

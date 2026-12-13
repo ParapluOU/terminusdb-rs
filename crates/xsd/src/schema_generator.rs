@@ -4,8 +4,8 @@ use crate::schema_model::{
     Cardinality, ChildElement, Restriction, SimpleTypeVariety, XsdAttribute, XsdComplexType,
     XsdSchema, XsdSimpleType,
 };
+use crate::names::{keyed_children, split_clark, Names, XSD_NAMESPACE};
 use crate::Result;
-use heck::ToPascalCase;
 use std::collections::HashMap;
 use std::path::{Path, PathBuf};
 use terminusdb_schema::{Context, Key, Property, Schema, SetCardinality, TypeFamily};
@@ -81,19 +81,10 @@ pub struct XsdToSchemaGenerator {
     /// Built during generate() so map_xsd_type_to_tdb_class can resolve
     /// type aliases like HeadingLevelType → xs:positiveInteger → xsd:integer.
     simple_type_bases: std::collections::HashMap<String, String>,
-}
-
-/// How a schema form reads its properties, which is what decides whether a
-/// property only one of two definitions has can be added to the other.
-///
-/// Named rather than a boolean argument: at the call site `Holds::OneOfThem`
-/// says which form is being merged, where `false` would say nothing.
-#[derive(Clone, Copy, Debug)]
-enum Holds {
-    /// A class: every property it declares is a property of every instance.
-    AllOfThem,
-    /// A tagged union: exactly one of its properties is ever set.
-    OneOfThem,
+    /// What every declaration of the schema being generated is called: set at
+    /// the start of [`generate`](Self::generate), and the one place a class id
+    /// comes from. See [`crate::names`].
+    names: Option<Names>,
 }
 
 impl XsdToSchemaGenerator {
@@ -105,6 +96,7 @@ impl XsdToSchemaGenerator {
             suppress_document_roots: false,
             storage_namespace: None,
             simple_type_bases: std::collections::HashMap::new(),
+            names: None,
         }
     }
 
@@ -116,6 +108,7 @@ impl XsdToSchemaGenerator {
             suppress_document_roots: false,
             storage_namespace: None,
             simple_type_bases: std::collections::HashMap::new(),
+            names: None,
         }
     }
 
@@ -160,7 +153,44 @@ impl XsdToSchemaGenerator {
         self
     }
 
+    /// The names of the schema being generated.
+    fn names(&self) -> &Names {
+        self.names
+            .as_ref()
+            .expect("`generate` names the schema's declarations before it generates anything")
+    }
+
+    /// The class a document rooted at the global element `element` is, by the
+    /// element's local name as a caller's configuration writes it. The
+    /// bundle's own element first: a configuration names a root by local name
+    /// alone, and where two namespaces declare one it means its own.
+    fn root_class(&self, xsd_schema: &XsdSchema, element: &str) -> Option<String> {
+        let wanted = element.to_lowercase();
+        let named = |e: &&crate::schema_model::XsdElement| split_clark(&e.name).1.to_lowercase() == wanted;
+        let own = |e: &&crate::schema_model::XsdElement| split_clark(&e.name).0 == self.names().own();
+        let found = xsd_schema
+            .root_elements
+            .iter()
+            .filter(named)
+            .find(own)
+            .or_else(|| xsd_schema.root_elements.iter().find(named))?;
+        Some(self.class_of_element(found))
+    }
+
+    /// The class of a global element: its type's, named or anonymous.
+    fn class_of_element(&self, element: &crate::schema_model::XsdElement) -> String {
+        match element.type_info.as_ref().and_then(|info| info.qualified_name.as_ref().or(info.name.as_ref())) {
+            Some(type_name) => self.names().class_of(type_name),
+            None => self.names().class_of(&element.name),
+        }
+    }
+
     pub fn generate(&mut self, xsd_schema: &XsdSchema) -> Result<Vec<Schema>> {
+        // Every declaration is named before anything is generated from one,
+        // so a class id is read from one table and never worked out where it
+        // is used.
+        self.names = Some(Names::of(xsd_schema)?);
+
         // Build a map of restricted simple type names → base XSD types.
         // Types with non-enum restrictions (min/max, pattern) can't be expressed
         // in TDB's schema language, so properties referencing them need to resolve
@@ -246,44 +276,10 @@ impl XsdToSchemaGenerator {
             // nothing" and make every root element a document.
             std::collections::HashSet::new()
         } else {
-            use heck::ToPascalCase;
-
             // First, try to find matches from entry_point_elements
             let matched_types: std::collections::HashSet<String> = effective_entry_points
                 .iter()
-                .filter_map(|elem_name| {
-                    // Find the root element by name (case-insensitive match)
-                    let elem_name_lower = elem_name.to_lowercase();
-                    xsd_schema
-                        .root_elements
-                        .iter()
-                        .find(|e| {
-                            // Match on local name part (after } if Clark notation)
-                            let local = e.name.split('}').last().unwrap_or(&e.name);
-                            local.to_lowercase() == elem_name_lower
-                        })
-                        .map(|elem| {
-                            // Get the type name from the element's type_info.
-                            // For named types, use the type name; for anonymous types,
-                            // use the element name (same as how schemas are generated).
-                            elem.type_info
-                                .as_ref()
-                                .and_then(|ti| {
-                                    ti.qualified_name.as_ref().or(ti.name.as_ref()).map(
-                                        |type_name| {
-                                            let local =
-                                                type_name.split('}').last().unwrap_or(type_name);
-                                            local.to_pascal_case()
-                                        },
-                                    )
-                                })
-                                .unwrap_or_else(|| {
-                                    // Anonymous type — use element name as class name
-                                    let local = elem.name.split('}').last().unwrap_or(&elem.name);
-                                    local.to_pascal_case()
-                                })
-                        })
-                })
+                .filter_map(|elem_name| self.root_class(xsd_schema, elem_name))
                 .collect();
 
             // If no entry_point_elements matched any root elements, fall back to treating
@@ -294,25 +290,7 @@ impl XsdToSchemaGenerator {
                 xsd_schema
                     .root_elements
                     .iter()
-                    .filter_map(|elem| {
-                        elem.type_info
-                            .as_ref()
-                            .and_then(|ti| {
-                                ti.qualified_name
-                                    .as_ref()
-                                    .or(ti.name.as_ref())
-                                    .map(|type_name| {
-                                        let local =
-                                            type_name.split('}').last().unwrap_or(type_name);
-                                        local.to_pascal_case()
-                                    })
-                            })
-                            .or_else(|| {
-                                // For anonymous types, use element name as type name
-                                let local = elem.name.split('}').last().unwrap_or(&elem.name);
-                                Some(local.to_pascal_case())
-                            })
-                    })
+                    .map(|elem| self.class_of_element(elem))
                     .collect()
             } else {
                 matched_types
@@ -330,27 +308,11 @@ impl XsdToSchemaGenerator {
             .iter()
             .filter(|_| !self.suppress_document_roots)
         {
-            let elem_name_lower = elem_name.to_lowercase();
-            let type_name = xsd_schema
-                .root_elements
-                .iter()
-                .find(|e| {
-                    let local = e.name.split('}').last().unwrap_or(&e.name);
-                    local.to_lowercase() == elem_name_lower
-                })
-                .and_then(|elem| {
-                    elem.type_info.as_ref().and_then(|ti| {
-                        ti.qualified_name
-                            .as_ref()
-                            .or(ti.name.as_ref())
-                            .map(|type_name| {
-                                let local = type_name.split('}').last().unwrap_or(type_name);
-                                local.to_pascal_case()
-                            })
-                    })
-                })
-                // Fallback: PascalCase of the element name itself (for anonymous types)
-                .unwrap_or_else(|| elem_name_lower.to_pascal_case());
+            // Fallback: the class an element of that name would have (for
+            // an element the schema does not declare globally).
+            let type_name = self
+                .root_class(xsd_schema, elem_name)
+                .unwrap_or_else(|| self.names().class_of(&elem_name.to_lowercase()));
             document_root_types.insert(type_name);
         }
 
@@ -361,19 +323,8 @@ impl XsdToSchemaGenerator {
             std::collections::HashMap::new();
         for complex_type in &xsd_schema.complex_types {
             if let Some(ref base_type) = complex_type.base_type {
-                let (_, base_local_name) = self.parse_clark_notation(base_type);
-                let base_class = base_local_name.to_pascal_case();
-
-                let (_, derived_local_name) =
-                    self.parse_clark_notation(if complex_type.is_anonymous {
-                        complex_type
-                            .element_name
-                            .as_ref()
-                            .unwrap_or(&complex_type.name)
-                    } else {
-                        &complex_type.name
-                    });
-                let derived_class = derived_local_name.to_pascal_case();
+                let base_class = self.names().class_of(base_type);
+                let derived_class = self.names().class_of(&complex_type.name);
 
                 // Skip self-inheritance (element with same name as its base type)
                 if base_class != derived_class {
@@ -405,13 +356,6 @@ impl XsdToSchemaGenerator {
             }
         }
 
-        // Build URI→prefix reverse map for namespaced attribute property names
-        let uri_to_prefix: std::collections::HashMap<String, String> = xsd_schema
-            .namespace_prefixes
-            .iter()
-            .map(|(prefix, uri)| (uri.clone(), prefix.clone()))
-            .collect();
-
         // Generate schemas for complex types
         for complex_type in &xsd_schema.complex_types {
             let type_schemas = self.generate_class_from_complex_type_with_context(
@@ -419,7 +363,6 @@ impl XsdToSchemaGenerator {
                 &non_subdocument_types,
                 &xsd_schema.simple_types,
                 &xsd_schema.complex_types,
-                &uri_to_prefix,
             )?;
             schemas.extend(type_schemas);
         }
@@ -520,6 +463,32 @@ impl XsdToSchemaGenerator {
             prefixes.insert(prefix.clone(), tdb_uri);
         }
 
+        // And the prefixes the generated names use: a prefix for the names
+        // of every namespace the bundle touches — the XSD's own where it
+        // declares one, which is then the line above again — and a prefix for
+        // each foreign namespace's **classes**, bound under this schema's own
+        // IRI. See [`crate::names`].
+        let as_iri = |namespace: &str| {
+            let normalized = Self::normalize_namespace_to_uri(namespace);
+            if normalized.ends_with('#') || normalized.ends_with('/') {
+                normalized
+            } else {
+                format!("{}#", normalized)
+            }
+        };
+        for (prefix, iri) in self.names().context_prefixes(&schema_ns, as_iri)? {
+            match prefixes.get(&prefix) {
+                Some(held) if *held != iri => {
+                    return Err(crate::XsdError::Parsing(format!(
+                        "the prefix `{prefix}` would stand for both {held} and {iri}"
+                    )));
+                }
+                _ => {
+                    prefixes.insert(prefix, iri);
+                }
+            }
+        }
+
         let context = Context {
             schema: schema_ns.clone(),
             base: base_ns,
@@ -527,19 +496,26 @@ impl XsdToSchemaGenerator {
             documentation: None,
         };
 
-        // Update schemas to use the normalized namespace in their base field.
-        // This is necessary because to_namespaced_json() checks for :// in base
-        // to determine if namespace qualification is needed.
+        // Bare ids resolve against the context's `@schema`; prefixed ones are
+        // left as written. See `resolve_bare_ids_against`.
         let schemas = schemas
             .into_iter()
-            .map(|schema| Self::update_schema_namespace(schema, &schema_ns))
+            .map(|schema| Self::resolve_bare_ids_against(schema, &schema_ns))
             .collect();
 
         Ok((context, schemas))
     }
 
-    /// Update a schema's namespace (base) field to use the normalized namespace.
-    fn update_schema_namespace(schema: Schema, normalized_ns: &str) -> Schema {
+    /// Say which IRI a schema's **bare** ids resolve against: the database's
+    /// `@schema`.
+    ///
+    /// This is the default namespace and nothing more. It is the same for
+    /// every schema of a bundle, so it tells no two classes apart and is not
+    /// where a class's own namespace is recorded: a class declared in another
+    /// namespace than the bundle's own carries that in its **id**, as a
+    /// prefix (`mml-class:Annotation`), which `to_namespaced_json` leaves as
+    /// written and the server resolves against the `@context`.
+    fn resolve_bare_ids_against(schema: Schema, normalized_ns: &str) -> Schema {
         match schema {
             Schema::Class {
                 id,
@@ -1155,72 +1131,39 @@ impl XsdToSchemaGenerator {
     }
 
     /// Reduce the schemas generated for a bundle to **one definition per
-    /// name**, losing nothing and refusing where nothing can be lost silently.
+    /// name**, or refuse.
     ///
-    /// Three things happen and the distinction between them is the whole point.
+    /// Two outcomes, and only two:
     ///
-    /// 1. **The same schema reached twice** — a bundle reaching one file
-    ///    through two `xs:include`s — is collapsed. This is what the function
-    ///    was written for.
-    /// 2. **Two definitions that can be made into one** are made into one, and
-    ///    that one says everything both said. It arises because the generator
-    ///    names a class after an element's local name, and an element declared
-    ///    in several places (or in two of a bundle's namespaces) is generated
-    ///    once per declaration with whatever children and attributes stood
-    ///    there. Since the two share a name they are, to TerminusDB, one class,
-    ///    and the only definition consistent with that which **drops nothing**
-    ///    is the one admitting both. Measured on the corpus, this is what every
-    ///    real repeat is: NISO-STS generates `Table` twice (the HTML model with
-    ///    `border`/`cellpadding`, and the CALS model with `colsep`/`rowsep`)
-    ///    and `Annotation` twice (its own, and MathML's `<annotation>`), and
-    ///    `kits/gdocs/` generates the tagged union `SemanticsChild` three
-    ///    times, MathML declaring `<semantics>` in three places with three
-    ///    child sets.
-    /// 3. **Two definitions that cannot** are refused, naming the key, what
-    ///    stands in the way, and both definitions.
+    /// - A name reached twice **identically** is one definition, silently.
+    ///   That is what deduplication is for: a bundle with two entry points
+    ///   generates everything they share twice, and a type reached through
+    ///   two `xs:import`s is collected twice.
+    /// - A name reached with **two different definitions** is refused
+    ///   ([`XsdError::ConflictingSchema`]), naming it and showing both.
     ///
-    /// **Keeping the first and saying nothing — what this did until
-    /// 2026-12-13 — is none of those.** It is a class dropped, and silently:
-    /// nothing downstream can tell that the definition it was handed is not
-    /// what the XSD says. NISO-STS has been stored with the CALS table's
-    /// attributes missing that way, and with MathML's `<annotation>` storable
-    /// as nothing.
-    ///
-    /// **What the one definition is.** The weakest definition that can hold
-    /// everything either of them could hold. Anything but the properties — the
-    /// key, `@subdocument`, `@abstract`, `@unfoldable`, `@shared`, what it
-    /// inherits, its documentation — must be equal, because none of those is a
-    /// thing one reading can weaken into another. The properties are the union
-    /// of both, and a property only **one** of them has is taken as
-    /// `Optional` where it was mandatory: it is required in one declaration's
-    /// context and not in the other's, so in the one class it is required in
-    /// neither — NISO-STS's `PartOfSpeech` is `<part-of-speech>` holding text
-    /// in one place and carrying a required `@value` in another. Nothing is
-    /// lost by that: a constraint is loosened in **storage**, where what a
-    /// document must say is decided by validation against the XSD and not by
-    /// which properties a class makes mandatory. For a tagged union a variant
-    /// is added as it stands, exactly one ever being set, so there is nothing
-    /// to loosen.
-    ///
-    /// **What is refused** is a property both definitions have and describe
-    /// differently: two ranges for one name have no common reading, so there is
-    /// no definition that holds both and keeping either would silently store
-    /// one kind of content as another. An `Enum` and a `OneOfClass` are
-    /// reconciled only by being identical — an enum's values are what a
-    /// document may *say*, and widening them changes what the schema means
-    /// rather than reading it.
+    /// **There is no third.** There used to be: two different definitions were
+    /// reconciled into one that held everything either could — the union of
+    /// their properties, a property only one of them required loosened to
+    /// `Optional`. That was a holding action for a naming fault, and a wrong
+    /// one: every case it met was two **unrelated** declarations that merely
+    /// shared a spelling (NISO-STS's HTML `<table>` and its OASIS CALS
+    /// `<table>`, its own `<annotation>` and MathML's), so it fused classes
+    /// that have nothing to do with each other and made storage stop recording
+    /// that a property is required. Now that a class is named in the namespace
+    /// and by the declaration it came from ([`crate::names`]), those no longer
+    /// share a name, and two different definitions under one name can only be
+    /// a fault — in the bundle, or in the naming — which is said rather than
+    /// papered over.
     ///
     /// The comparison is of what would be **stored** — each schema's own
     /// namespaced JSON, with every object's keys ordered, so the order
     /// properties were generated in is not read as a difference. `Schema`'s own
     /// `PartialEq` compares class names alone and would call every repeat
-    /// identical, which is the fault this is written against.
+    /// identical.
     ///
-    /// **Every form is keyed, not only `Class`.** Enums and tagged unions used
-    /// to fall into an unconditional `else` and be emitted once per generation,
-    /// so gdocs shipped three conflicting `SemanticsChild` unions to the server
-    /// and which one it kept was its business — the same silent choice, one
-    /// layer down.
+    /// **Every form shares one space of names**, because TerminusDB has one: a
+    /// class and an enum of one id are a conflict, not two things.
     pub fn deduplicate_schemas(&self, schemas: Vec<Schema>) -> Result<Vec<Schema>> {
         // The order schemas were generated in is kept: it is what every
         // existing caller and test reads, and a map's order is nobody's.
@@ -1228,15 +1171,25 @@ impl XsdToSchemaGenerator {
         let mut held: HashMap<String, Schema> = HashMap::new();
 
         for schema in schemas {
-            let key = Self::schema_key(&schema);
-            match held.remove(&key) {
+            let key = schema.class_name().clone();
+            match held.get(&key) {
                 None => {
                     order.push(key.clone());
                     held.insert(key, schema);
                 }
                 Some(first) => {
-                    let one = Self::one_definition(&key, first, schema)?;
-                    held.insert(key, one);
+                    let (ours, theirs) = (
+                        Self::canonical_json(&first.to_namespaced_json()),
+                        Self::canonical_json(&schema.to_namespaced_json()),
+                    );
+                    if ours != theirs {
+                        return Err(crate::XsdError::ConflictingSchema {
+                            name: key,
+                            reason: "one name has one definition, and nothing says which of these it is".to_string(),
+                            first: ours,
+                            second: theirs,
+                        });
+                    }
                 }
             }
         }
@@ -1248,216 +1201,6 @@ impl XsdToSchemaGenerator {
                     .expect("a key was put in `order` only with its schema")
             })
             .collect())
-    }
-
-    /// One definition saying what both say, or a refusal saying why it cannot
-    /// be had. See [`deduplicate_schemas`](Self::deduplicate_schemas).
-    fn one_definition(key: &str, first: Schema, second: Schema) -> Result<Schema> {
-        let refuse = |reason: String, first: &Schema, second: &Schema| {
-            crate::XsdError::ConflictingSchema {
-                name: key.to_string(),
-                reason,
-                first: Self::canonical_json(&first.to_namespaced_json()),
-                second: Self::canonical_json(&second.to_namespaced_json()),
-            }
-        };
-
-        // The same schema reached twice. Nothing to reconcile.
-        if Self::canonical_json(&first.to_namespaced_json())
-            == Self::canonical_json(&second.to_namespaced_json())
-        {
-            return Ok(first);
-        }
-
-        // Everything that is not a property has to agree, and it is compared
-        // as the server would see it rather than field by field, so a field
-        // added to `Schema` is covered without a change here.
-        if Self::canonical_json(&Self::without_properties(&first).to_namespaced_json())
-            != Self::canonical_json(&Self::without_properties(&second).to_namespaced_json())
-        {
-            return Err(refuse(
-                "they differ in something other than their properties — the key, \
-                 whether they are a subdocument, what they inherit or how they are \
-                 documented — and that is not a reading of one class but two"
-                    .to_string(),
-                &first,
-                &second,
-            ));
-        }
-
-        match (&first, &second) {
-            (
-                Schema::Class { properties: ours, .. },
-                Schema::Class { properties: theirs, .. },
-            ) => {
-                let merged = Self::merged_properties(key, ours, theirs, Holds::AllOfThem)
-                    .map_err(|reason| refuse(reason, &first, &second))?;
-                Ok(Self::with_properties(first, merged))
-            }
-            (
-                Schema::TaggedUnion { properties: ours, .. },
-                Schema::TaggedUnion { properties: theirs, .. },
-            ) => {
-                let merged = Self::merged_properties(key, ours, theirs, Holds::OneOfThem)
-                    .map_err(|reason| refuse(reason, &first, &second))?;
-                Ok(Self::with_properties(first, merged))
-            }
-            // An enum's values are what a document may *say*; widening them
-            // changes what the schema means rather than reading it, so two
-            // enums of one name are reconciled only by being identical — and
-            // they are not, or the comparison above would have returned.
-            (Schema::Enum { .. }, Schema::Enum { .. }) => Err(refuse(
-                "two enumerations of one name list different values, and admitting \
-                 both would let a document say something neither says"
-                    .to_string(),
-                &first,
-                &second,
-            )),
-            // A `OneOfClass` is a set of alternative property groups and has no
-            // single property list to merge.
-            (Schema::OneOfClass { .. }, Schema::OneOfClass { .. }) => Err(refuse(
-                "two `OneOfClass` definitions of one name cannot be read as one"
-                    .to_string(),
-                &first,
-                &second,
-            )),
-            // The key carries the form, so two schemas under one key are of one
-            // form. Said rather than passed over, so that a form added to
-            // `Schema` is a compile error here.
-            (Schema::Class { .. }, _)
-            | (Schema::TaggedUnion { .. }, _)
-            | (Schema::Enum { .. }, _)
-            | (Schema::OneOfClass { .. }, _) => Err(refuse(
-                "they are not even of the same form".to_string(),
-                &first,
-                &second,
-            )),
-        }
-    }
-
-    /// The properties of both definitions as one list, or why they cannot be
-    /// one.
-    ///
-    /// `holds` says how the form reads its properties, which decides what
-    /// happens to one that only one definition has: a class holds all of them,
-    /// so a mandatory one is taken as `Optional`; a tagged union holds exactly
-    /// one of them, so an added variant binds nothing and is taken as it
-    /// stands.
-    fn merged_properties(
-        key: &str,
-        ours: &[Property],
-        theirs: &[Property],
-        holds: Holds,
-    ) -> std::result::Result<Vec<Property>, String> {
-        let mut merged = ours.to_vec();
-        let mut added: Vec<Property> = Vec::new();
-        for theirs in theirs {
-            match ours.iter().find(|ours| ours.name == theirs.name) {
-                Some(ours) if ours == theirs => {}
-                Some(ours) => {
-                    return Err(format!(
-                        "both say what `{}` of `{key}` holds and they do not agree: \
-                         `{}` against `{}`",
-                        theirs.name, ours.class, theirs.class
-                    ));
-                }
-                None => {
-                    let mut theirs = theirs.clone();
-                    // Required in one declaration's context and not in the
-                    // other's, so required in neither of the one class.
-                    if matches!(holds, Holds::AllOfThem) && theirs.r#type.is_none() {
-                        theirs.r#type = Some(TypeFamily::Optional);
-                    }
-                    added.push(theirs);
-                }
-            }
-        }
-        // Whatever each was generated in order of, what is added is added in
-        // one order, so the merged definition does not depend on which
-        // declaration the generator reached first.
-        added.sort_by(|a, b| a.name.cmp(&b.name));
-        merged.extend(added);
-        Ok(merged)
-    }
-
-    /// The same schema with no properties, for comparing everything else about
-    /// it.
-    fn without_properties(schema: &Schema) -> Schema {
-        Self::with_properties(schema.clone(), Vec::new())
-    }
-
-    /// The same schema carrying `properties`.
-    fn with_properties(schema: Schema, properties: Vec<Property>) -> Schema {
-        match schema {
-            Schema::Class {
-                id,
-                base,
-                key,
-                documentation,
-                subdocument,
-                r#abstract,
-                inherits,
-                unfoldable,
-                shared,
-                properties: _,
-            } => Schema::Class {
-                id,
-                base,
-                key,
-                documentation,
-                subdocument,
-                r#abstract,
-                inherits,
-                unfoldable,
-                shared,
-                properties,
-            },
-            Schema::TaggedUnion {
-                id,
-                base,
-                key,
-                r#abstract,
-                documentation,
-                subdocument,
-                properties: _,
-                unfoldable,
-                shared,
-            } => Schema::TaggedUnion {
-                id,
-                base,
-                key,
-                r#abstract,
-                documentation,
-                subdocument,
-                properties,
-                unfoldable,
-                shared,
-            },
-            // Neither an enum nor a `OneOfClass` carries a property list of
-            // this shape; both are only ever compared whole.
-            other @ (Schema::Enum { .. } | Schema::OneOfClass { .. }) => other,
-        }
-    }
-
-    /// The name a schema is reduced under: its form, its namespace and its id.
-    ///
-    /// The **form** is part of it because a class and an enum of one name are
-    /// two different things to TerminusDB and neither reads as the other. Every
-    /// variant is named explicitly, so a form added to `Schema` is a compile
-    /// error here rather than a schema that quietly stops being checked.
-    fn schema_key(schema: &Schema) -> String {
-        let (form, id, base) = match schema {
-            Schema::Class { id, base, .. } => ("Class", id, base.clone()),
-            Schema::TaggedUnion { id, base, .. } => ("TaggedUnion", id, base.clone()),
-            Schema::Enum { id, base, .. } => ("Enum", id, base.clone()),
-            // A `OneOfClass` carries no namespace of its own; its id is the
-            // whole of its identity.
-            Schema::OneOfClass { id, .. } => ("OneOfClass", id, None),
-        };
-        match base {
-            Some(ns) => format!("{form} {ns}{id}"),
-            None => format!("{form} {id}"),
-        }
     }
 
     /// A schema's stored JSON with every object's keys in order, so two
@@ -1508,20 +1251,14 @@ impl XsdToSchemaGenerator {
         root_element_types: &std::collections::HashSet<String>,
         simple_types: &[XsdSimpleType],
         complex_types: &[XsdComplexType],
-        uri_to_prefix: &std::collections::HashMap<String, String>,
     ) -> Result<Vec<Schema>> {
-        // Extract namespace and local name from Clark notation: {namespace}localName
-        let (namespace, local_name) = self.parse_clark_notation(if complex_type.is_anonymous {
-            complex_type
-                .element_name
-                .as_ref()
-                .unwrap_or(&complex_type.name)
-        } else {
-            &complex_type.name
-        });
-
-        // Convert to PascalCase for TerminusDB class naming convention
-        let class_id = local_name.to_pascal_case();
+        // The class this type is, in the namespace it was declared in. Read
+        // from the one table of names: see [`crate::names`].
+        let class_id = self.names().class_of(&complex_type.name);
+        // `base` is the default namespace a bare id resolves against, and is
+        // rewritten to the database's `@schema` in `generate_with_context`. A
+        // class of another namespace says so in its **id**, as a prefix.
+        let namespace: Option<String> = None;
 
         let mut schemas = Vec::new();
         let mut properties = Vec::new();
@@ -1529,7 +1266,7 @@ impl XsdToSchemaGenerator {
         // Add attribute properties (common to both mixed and non-mixed)
         if let Some(ref attributes) = complex_type.attributes {
             for attr in attributes {
-                properties.push(self.attribute_to_property(attr, uri_to_prefix)?);
+                properties.push(self.attribute_to_property(attr)?);
             }
         }
 
@@ -1544,11 +1281,8 @@ impl XsdToSchemaGenerator {
         // Check if base type defines children (inherited — don't redefine to avoid
         // diamond property violation in TerminusDB)
         let base_has_children = if let Some(ref base_type) = complex_type.base_type {
-            let (_, base_local_name) = self.parse_clark_notation(base_type);
             complex_types.iter().any(|ct| {
-                let (_, ct_local) = self.parse_clark_notation(&ct.name);
-                (ct_local == base_local_name || ct.name == *base_type)
-                    && ct.child_elements.as_ref().is_some_and(|c| !c.is_empty())
+                ct.name == *base_type && ct.child_elements.as_ref().is_some_and(|c| !c.is_empty())
             })
         } else {
             false
@@ -1584,14 +1318,9 @@ impl XsdToSchemaGenerator {
 
             if needs_text_property {
                 let text_type = if let Some(ref base_type) = complex_type.base_type {
-                    let (_, base_local_name) = self.parse_clark_notation(base_type);
-                    let base_class = base_local_name.to_pascal_case();
                     simple_types
                         .iter()
-                        .find(|st| {
-                            let st_local = self.parse_clark_notation(&st.qualified_name).1;
-                            st_local.to_pascal_case() == base_class
-                        })
+                        .find(|st| st.qualified_name == *base_type || st.name == *base_type)
                         .and_then(|st| st.base_type.clone())
                         .and_then(|bt| self.map_xsd_type_to_tdb_class(&bt).ok())
                         .unwrap_or_else(|| "xsd:string".to_string())
@@ -1646,26 +1375,17 @@ impl XsdToSchemaGenerator {
         // we should NOT create class inheritance because simple types don't become
         // TerminusDB classes. Instead, the _text property captures the value.
         let inherits = if let Some(ref base_type) = complex_type.base_type {
-            let (base_ns, base_local_name) = self.parse_clark_notation(base_type);
-            let base_class = base_local_name.to_pascal_case();
+            let base_class = self.names().class_of(base_type);
 
             // Check if base is an XSD built-in primitive type (xs:string, xs:integer, etc.)
-            // Note: parse_clark_notation adds a # suffix, so check for both variants
-            let base_is_xsd_primitive = base_ns
-                .as_ref()
-                .map(|ns| {
-                    ns == "http://www.w3.org/2001/XMLSchema"
-                        || ns == "http://www.w3.org/2001/XMLSchema#"
-                })
-                .unwrap_or(false);
+            let base_is_xsd_primitive = split_clark(base_type).0 == Some(XSD_NAMESPACE);
 
             // Check if this is simpleContent extending a simple type
             let base_is_simple_type = complex_type.has_simple_content
                 && (base_is_xsd_primitive
-                    || simple_types.iter().any(|st| {
-                        let st_local = self.parse_clark_notation(&st.qualified_name).1;
-                        st_local.to_pascal_case() == base_class
-                    }));
+                    || simple_types
+                        .iter()
+                        .any(|st| st.qualified_name == *base_type || st.name == *base_type));
 
             if base_is_simple_type {
                 // Simple type bases don't become class inheritance
@@ -1720,11 +1440,9 @@ impl XsdToSchemaGenerator {
     ///
     /// Returns None if the simple type doesn't need a schema definition.
     fn generate_from_simple_type(&self, simple_type: &XsdSimpleType) -> Result<Option<Schema>> {
-        // Extract namespace and local name from Clark notation
-        let (namespace, local_name) = self.parse_clark_notation(&simple_type.name);
-
-        // Convert to PascalCase for TerminusDB naming
-        let type_id = local_name.to_pascal_case();
+        // The class this type is: see [`crate::names`].
+        let type_id = self.names().class_of(&simple_type.name);
+        let namespace: Option<String> = None;
 
         // Check for union types (xs:union memberTypes="...")
         if simple_type.variety == Some(SimpleTypeVariety::Union) {
@@ -1816,11 +1534,7 @@ impl XsdToSchemaGenerator {
     ///
     /// For namespaced attributes (like xlink:href), the property name includes
     /// the namespace prefix so TDB can resolve it via the context.
-    fn attribute_to_property(
-        &self,
-        attr: &XsdAttribute,
-        uri_to_prefix: &std::collections::HashMap<String, String>,
-    ) -> Result<Property> {
+    fn attribute_to_property(&self, attr: &XsdAttribute) -> Result<Property> {
         let class = self.map_xsd_type_to_tdb_class(&attr.attr_type)?;
 
         let r#type = match attr.use_type.as_str() {
@@ -1828,17 +1542,10 @@ impl XsdToSchemaGenerator {
             _ => Some(TypeFamily::Optional),
         };
 
-        // Use namespace-prefixed name for namespaced attributes
-        let name = if let Some(ref ns) = attr.namespace {
-            if let Some(prefix) = uri_to_prefix.get(ns.as_str()) {
-                format!("{}:{}", prefix, attr.name)
-            } else {
-                attr.name.clone()
-            }
-        } else {
-            let (_, local_name) = self.parse_clark_notation(&attr.name);
-            local_name
-        };
+        // A namespaced attribute is held under its namespace's prefix; an
+        // unprefixed one is in no namespace and is held bare.
+        let (in_name, local) = split_clark(&attr.name);
+        let name = self.names().attribute_key(attr.namespace.as_deref().or(in_name), local);
 
         Ok(Property {
             name,
@@ -1931,11 +1638,11 @@ impl XsdToSchemaGenerator {
             }
         };
 
-        // Extract local name from Clark notation for property name
-        let (_, local_name) = self.parse_clark_notation(&element.name);
-
+        // The property an element is held under says its namespace where that
+        // is not the bundle's own. `generate_children_union` names it again
+        // where one content model holds the name with two types.
         Ok(Property {
-            name: local_name,
+            name: self.names().element_key(&element.name),
             r#type,
             class,
             unfold: false,
@@ -1996,16 +1703,22 @@ impl XsdToSchemaGenerator {
         // namespace used to be split off here and dropped, which is what made
         // the MathML table below namespace-blind: see
         // [`Self::mathml_simple_type`].
-        let (namespace, type_name) = match xsd_type.split_once('}') {
-            Some((namespace, local)) => (Some(namespace.trim_start_matches('{')), local),
-            None => (None, xsd_type),
-        };
+        let (namespace, type_name) = split_clark(xsd_type);
 
         // MathML's own simple types, and only in MathML's own namespace.
         if namespace == Some(MATHML_NAMESPACE) {
             if let Some(mapped) = Self::mathml_simple_type(type_name) {
                 return Ok(mapped.to_string());
             }
+        }
+
+        // A type some other namespace declares is that namespace's, whatever
+        // it is called: `{urn:x}string` and `{urn:x}date` are not XML Schema's
+        // `string` and `date`. The table of built-ins below was asked by local
+        // name alone, so such a type was stored as the built-in it shares a
+        // spelling with.
+        if namespace.is_some_and(|ns| ns != XSD_NAMESPACE) {
+            return self.user_type(xsd_type);
         }
 
         // Map XSD built-in types to TerminusDB types
@@ -2053,23 +1766,25 @@ impl XsdToSchemaGenerator {
             // Check if this is a restricted simple type with a base type.
             // Types like HeadingLevelType (restriction of xs:positiveInteger)
             // don't get their own TDB schema — resolve to the base type instead.
-            other => {
-                if let Some(base) = self.simple_type_bases.get(other).cloned() {
-                    return self.map_xsd_type_to_tdb_class(&base);
-                }
-                // Also try Clark notation stripped name
-                let stripped = other.split('}').last().unwrap_or(other);
-                if stripped != other {
-                    if let Some(base) = self.simple_type_bases.get(stripped).cloned() {
-                        return self.map_xsd_type_to_tdb_class(&base);
-                    }
-                }
-                // Genuine user-defined class - convert to PascalCase
-                return Ok(other.to_pascal_case());
-            }
+            _ => return self.user_type(xsd_type),
         };
 
         Ok(mapped.to_string())
+    }
+
+    /// The class of a type the schema declares itself.
+    ///
+    /// A restricted simple type has no class of its own — a bound or a pattern
+    /// cannot be said in TerminusDB's schema language — and resolves to its
+    /// base. Anything else is the class the table of names gives it.
+    fn user_type(&self, xsd_type: &str) -> Result<String> {
+        let (_, local) = split_clark(xsd_type);
+        for name in [xsd_type, local] {
+            if let Some(base) = self.simple_type_bases.get(name).cloned() {
+                return self.map_xsd_type_to_tdb_class(&base);
+            }
+        }
+        Ok(self.names().class_of(xsd_type))
     }
 
     // ========================================================================
@@ -2093,9 +1808,11 @@ impl XsdToSchemaGenerator {
     ) -> Result<(Schema, String)> {
         let union_name = format!("{}Child", type_name);
 
-        let mut union_properties: Vec<Property> = child_elements
-            .iter()
-            .filter_map(|element| {
+        // One property per element and type: see `keyed_children`, which the
+        // element index reads the same children through.
+        let mut union_properties: Vec<Property> = keyed_children(self.names(), child_elements)
+            .into_iter()
+            .filter_map(|(key, element)| {
                 // How often an element may repeat is already carried by the
                 // enclosing `children: List<…>`, so a variant needs no type
                 // family for that — with one exception. An `xs:list`-typed
@@ -2107,7 +1824,7 @@ impl XsdToSchemaGenerator {
                 let is_list_value =
                     self.is_list_simple_type(&element.element_type, simple_types);
                 Some(Property {
-                    name: prop.name,
+                    name: key,
                     r#type: if is_list_value {
                         Some(TypeFamily::List)
                     } else {

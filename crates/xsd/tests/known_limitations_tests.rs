@@ -42,7 +42,8 @@ fn create_union_type_schema() -> XsdSchema {
         entry_point_elements: vec![],
         namespace_prefixes: Default::default(),
         complex_types: vec![XsdComplexType {
-            name: "ContainerType".to_string(),
+            declared_in: None,
+            name: "{http://example.com/test}ContainerType".to_string(),
             qualified_name: "{http://example.com/test}ContainerType".to_string(),
             category: "XsdComplexType".to_string(),
             is_complex: true,
@@ -52,6 +53,7 @@ fn create_union_type_schema() -> XsdSchema {
             content_model: Some("XsdGroup".to_string()),
             attributes: None,
             child_elements: Some(vec![ChildElement {
+                own_type: None,
                 name: "value".to_string(),
                 // Reference to the union type
                 element_type: "{http://example.com/test}StringOrNumber".to_string(),
@@ -64,7 +66,7 @@ fn create_union_type_schema() -> XsdSchema {
         }],
         // This union type is defined - now we can properly represent it!
         simple_types: vec![XsdSimpleType {
-            name: "StringOrNumber".to_string(),
+            name: "{http://example.com/test}StringOrNumber".to_string(),
             qualified_name: "{http://example.com/test}StringOrNumber".to_string(),
             category: "XsdSimpleType".to_string(),
             base_type: None,
@@ -163,7 +165,7 @@ fn test_xsd_simple_type_has_variety_field() {
     // - member_types: Option<Vec<String>> (for unions - extracted from xmlschema-rs)
 
     let simple_type = XsdSimpleType {
-        name: "TestType".to_string(),
+        name: "{http://test}TestType".to_string(),
         qualified_name: "{http://test}TestType".to_string(),
         category: "XsdSimpleType".to_string(),
         base_type: Some("xsd:string".to_string()),
@@ -174,12 +176,12 @@ fn test_xsd_simple_type_has_variety_field() {
     };
 
     // Verify variety is present
-    assert_eq!(simple_type.name, "TestType");
+    assert_eq!(simple_type.name, "{http://test}TestType");
     assert_eq!(simple_type.variety, Some(SimpleTypeVariety::Atomic));
 
     // List types can now be represented
     let list_type = XsdSimpleType {
-        name: "IntegerList".to_string(),
+        name: "{http://test}IntegerList".to_string(),
         qualified_name: "{http://test}IntegerList".to_string(),
         category: "XsdSimpleType".to_string(),
         base_type: None,
@@ -206,7 +208,8 @@ fn create_list_type_schema() -> XsdSchema {
         entry_point_elements: vec![],
         namespace_prefixes: Default::default(),
         complex_types: vec![XsdComplexType {
-            name: "DataContainer".to_string(),
+            declared_in: None,
+            name: "{http://example.com/test}DataContainer".to_string(),
             qualified_name: "{http://example.com/test}DataContainer".to_string(),
             category: "XsdComplexType".to_string(),
             is_complex: true,
@@ -218,6 +221,7 @@ fn create_list_type_schema() -> XsdSchema {
             child_elements: Some(vec![
                 // Element with unbounded cardinality (multiple XML elements)
                 ChildElement {
+                    own_type: None,
                     name: "items".to_string(),
                     element_type: "xsd:string".to_string(),
                     min_occurs: Some(0),
@@ -236,7 +240,7 @@ fn create_list_type_schema() -> XsdSchema {
             //
             // Now we CAN express this!
             XsdSimpleType {
-                name: "IntegerList".to_string(),
+                name: "{http://example.com/test}IntegerList".to_string(),
                 qualified_name: "{http://example.com/test}IntegerList".to_string(),
                 category: "XsdSimpleType".to_string(),
                 base_type: Some("xsd:integer".to_string()),
@@ -305,7 +309,8 @@ fn create_list_property_schema() -> XsdSchema {
         entry_point_elements: vec![],
         namespace_prefixes: Default::default(),
         complex_types: vec![XsdComplexType {
-            name: "DataWithList".to_string(),
+            declared_in: None,
+            name: "{http://example.com/test}DataWithList".to_string(),
             qualified_name: "{http://example.com/test}DataWithList".to_string(),
             category: "XsdComplexType".to_string(),
             is_complex: true,
@@ -317,6 +322,7 @@ fn create_list_property_schema() -> XsdSchema {
             child_elements: Some(vec![
                 // Element using the list type
                 ChildElement {
+                    own_type: None,
                     name: "scores".to_string(),
                     element_type: "{http://example.com/test}IntegerList".to_string(),
                     min_occurs: Some(1),
@@ -331,7 +337,7 @@ fn create_list_property_schema() -> XsdSchema {
             // This represents an xs:list type with variety=List
             // When xmlschema-rs is fixed, it will populate variety=List
             XsdSimpleType {
-                name: "IntegerList".to_string(),
+                name: "{http://example.com/test}IntegerList".to_string(),
                 qualified_name: "{http://example.com/test}IntegerList".to_string(),
                 category: "XsdSimpleType".to_string(),
                 base_type: Some("xsd:integer".to_string()),

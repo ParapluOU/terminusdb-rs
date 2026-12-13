@@ -38,6 +38,7 @@
 //! # Ok::<(), Box<dyn std::error::Error>>(())
 //! ```
 
+pub mod names;
 pub mod schema_generator;
 pub mod schema_model;
 pub mod xml_parser;
@@ -45,6 +46,7 @@ pub mod xsd_model;
 
 use thiserror::Error;
 
+pub use names::{ElementIndex, Names, Variant};
 pub use schema_model::*;
 pub use xml_parser::{ParseResult, XmlParseError, XmlToInstanceParser};
 pub use xsd_model::XsdModel;
