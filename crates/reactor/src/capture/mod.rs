@@ -134,6 +134,11 @@ pub trait CommitHistory: Send + Sync {
     async fn recent(&self, ns: &Namespace, count: usize) -> anyhow::Result<Vec<LogCommit>>;
 }
 
+/// How deep to ask the log when recovering a gap, widening until the watermark
+/// is found. Capped by `[capture].max_gap_walk`, which is the bound this ladder
+/// climbs towards and never past. See [`Applier::recover_gap`].
+const GAP_LADDER: [usize; 2] = [16, 128];
+
 /// What the applier did with an event. Returned for metrics and tests.
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
 pub enum Applied {
@@ -270,9 +275,42 @@ impl Applier {
         watermark: &CommitId,
         new_head: &CommitId,
     ) -> anyhow::Result<Applied> {
-        let log = self.history.recent(ns, self.max_gap_walk).await?;
+        // **Asked for the depth it needs, not for the bound.** `max_gap_walk` is
+        // a *limit* — "walk at most this many before treating it as a
+        // non-fast-forward" — and asking for all of it up front made every gap
+        // cost the deepest log read the configuration allows. A write hint
+        // carries no parent (`CommitEvent::new`), so the fast-forward branch in
+        // [`Applier::apply`] can never be taken for one and **every write
+        // through the frontend lands here**: measured against TerminusDB,
+        // `count=500` answers in about 440 ms where `count=16` answers the same
+        // three commits in about 9 ms. The write fence (2 s by default) has to
+        // cover that read plus a resolve per commit, so the deep read was
+        // enough on its own to make read-your-writes silently not hold — the
+        // frontend logging "a later read here may lag" and serving the pre-write
+        // snapshot.
+        //
+        // The ladder preserves the bound exactly: it widens until the watermark
+        // is found or `max_gap_walk` has been asked for, and only then is this a
+        // non-fast-forward. A history shorter than what was asked for is the
+        // whole history, so there is nothing deeper to find and the ladder stops.
+        let mut log = Vec::new();
+        let mut found = None;
+        let mut asked = 0;
+        for depth in GAP_LADDER.iter().copied().chain(std::iter::once(usize::MAX)) {
+            let depth = depth.min(self.max_gap_walk);
+            if depth <= asked {
+                continue;
+            }
+            asked = depth;
+            log = self.history.recent(ns, depth).await?;
+            found = log.iter().position(|entry| &entry.commit == watermark);
+            // Found it, or there is no more history to ask for, or we have
+            // asked for everything the bound allows.
+            if found.is_some() || log.len() < depth || depth == self.max_gap_walk {
+                break;
+            }
+        }
 
-        let found = log.iter().position(|entry| &entry.commit == watermark);
         let Some(index) = found else {
             // Our watermark is not among the head's recent ancestors: the
             // history was rewritten (rebase, reset, squash, apply, or a
@@ -351,6 +389,9 @@ mod tests {
     struct FakeHistory {
         commits: Vec<LogCommit>,
         calls: Mutex<usize>,
+        /// Every depth it was asked for, in order. The ladder is only
+        /// observable here: a caller sees the same answer either way.
+        depths: Mutex<Vec<usize>>,
     }
 
     impl FakeHistory {
@@ -369,6 +410,7 @@ mod tests {
             Arc::new(FakeHistory {
                 commits,
                 calls: Mutex::new(0),
+                depths: Mutex::new(Vec::new()),
             })
         }
     }
@@ -377,6 +419,7 @@ mod tests {
     impl CommitHistory for FakeHistory {
         async fn recent(&self, _ns: &Namespace, count: usize) -> anyhow::Result<Vec<LogCommit>> {
             *self.calls.lock() += 1;
+            self.depths.lock().push(count);
             Ok(self.commits.iter().take(count).cloned().collect())
         }
     }
@@ -839,6 +882,57 @@ mod tests {
             "the watermark must not move past a commit we cannot read"
         );
         assert!(h.resolved().is_empty(), "and we never even resolved it");
+    }
+
+    /// A gap is asked for at the depth it needs, widening only as far as it
+    /// must — never at `max_gap_walk` straight away.
+    ///
+    /// This is the whole of what the ladder buys, and it is invisible from the
+    /// answer: a deep read and a shallow one recover the same commits. What it
+    /// costs is a round trip against TerminusDB — about 440 ms at `count=500`
+    /// against about 9 ms at `count=16` for the same three commits — which the
+    /// write fence has to cover, along with a readability probe and a change
+    /// resolution per commit. Measured in Pubbin: this is about 430 ms of a
+    /// gap recovery that took some 4.1 s, so it is a real part of why a fence
+    /// times out and is not on its own why one did.
+    #[tokio::test]
+    async fn a_gap_is_asked_for_at_the_depth_it_needs() {
+        let chain: Vec<String> = (1..=200).map(|i| format!("c{i}")).collect();
+        let refs: Vec<&str> = chain.iter().map(String::as_str).collect();
+
+        // A gap of two, which the shallowest rung covers.
+        let mut near = harness(&refs, FakeGate::open());
+        near.apply(CommitEvent::new(CommitId::new("c198")))
+            .await
+            .unwrap();
+        near.history.depths.lock().clear();
+        let outcome = near
+            .apply(CommitEvent::new(CommitId::new("c200")))
+            .await
+            .unwrap();
+        assert_eq!(outcome, Applied::GapRecovered(2));
+        assert_eq!(
+            *near.history.depths.lock(),
+            vec![GAP_LADDER[0]],
+            "a gap of two is one log read at the shallowest rung, not one at the bound"
+        );
+
+        // A gap deeper than every rung still reaches the bound, by widening.
+        let mut far = harness(&refs, FakeGate::open());
+        far.apply(CommitEvent::new(CommitId::new("c1")))
+            .await
+            .unwrap();
+        far.history.depths.lock().clear();
+        let outcome = far
+            .apply(CommitEvent::new(CommitId::new("c200")))
+            .await
+            .unwrap();
+        assert_eq!(outcome, Applied::GapRecovered(199));
+        assert_eq!(
+            *far.history.depths.lock(),
+            vec![GAP_LADDER[0], GAP_LADDER[1], 500],
+            "a deep gap widens to the bound rather than failing at a rung"
+        );
     }
 
     #[tokio::test]
