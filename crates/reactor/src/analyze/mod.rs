@@ -638,8 +638,51 @@ pub fn plan(req: &ReqView, schema: &SchemaIndex, cfg: &AnalyzeConfig) -> Plan {
         "document" => document::plan(req, &ns, schema, cfg),
         "graphql" => graphql::plan(req, &ns, schema, cfg),
         "woql" => woql::plan(req, &ns, schema, cfg),
+        "log" if is_read_request(req) => log_plan(req, &ns, &endpoint),
         // Invariant 6: the default must never invert.
         _ => Plan::bypass("unknown endpoint"),
+    }
+}
+
+/// A read of a branch's commit history.
+///
+/// `log` was already in [`PINNABLE_READ_ENDPOINTS`], so a client that addressed
+/// a *commit* has always been served from the cache, immortally. The live form
+/// — `/api/log/<org>/<db>`, which is what every client that does not yet know
+/// the head must ask — fell through to `Plan::bypass("unknown endpoint")`, so
+/// asking the same question twice between two commits cost two round trips.
+/// That is the whole of what this arm changes.
+///
+/// **The dependency is [`Term::Everything`], and that is exact rather than
+/// conservative.** Everywhere else in this analyzer a barrier term means the
+/// analyzer gave up; here it is the honest read set, because what a log answers
+/// is *which commits there are* — it depends on nothing finer than "a commit
+/// happened" and on every commit equally. A finer term would be wrong in the
+/// direction that matters: a log that missed a commit is a log that names the
+/// wrong head, and a caller computing a write's expected head from it would
+/// have the write refused.
+///
+/// It is deliberately only `log`, and not the other nine pinnable read
+/// endpoints. `schema` depends on [`Term::Schema`], `frame` and `prefixes` on
+/// the schema graph, `diff` and `changes` on two commits rather than a branch:
+/// each is its own read set and each deserves its own arm, written when it is
+/// measured. Widening this one to cover them would be asserting a dependency
+/// nobody has checked.
+fn log_plan(req: &ReqView, ns: &Namespace, endpoint: &str) -> Plan {
+    let canonical = CanonicalRequest::from_request(req, endpoint, ns);
+    Plan::Read {
+        key: canonical.request_key(ns, None),
+        terms: vec![Term::Everything],
+        // A branch read, so the answer is the value at a watermark and is
+        // invalidated when one moves — the opposite of the pinned form.
+        immutable: false,
+        rewrite: None,
+        // Nothing in a log is a document id, so there is nothing to walk the
+        // response for.
+        augment: Augment::None,
+        // A log is a JSON array of commits, not of `@id`-bearing documents, so
+        // there is no spine to split it into.
+        decompose: Decompose::No,
     }
 }
 
@@ -1464,6 +1507,110 @@ mod tests {
             plan(&req, &schema_fixture(), &AnalyzeConfig::default()),
             Plan::Bypass { .. }
         ));
+    }
+
+    // ------------------------------------------------------------ the log
+
+    #[test]
+    fn a_live_log_read_is_cacheable_on_any_commit() {
+        let body = Bytes::new();
+        let h = headers();
+        let req = view(&Method::GET, "/api/log/admin/mydb", "count=500", &h, &body);
+        match plan(&req, &schema_fixture(), &AnalyzeConfig::default()) {
+            Plan::Read {
+                terms, immutable, ..
+            } => {
+                // Exact, not conservative: a log depends on every commit and on
+                // nothing finer than one having happened.
+                assert_eq!(terms, vec![Term::Everything]);
+                // A branch read is served at a watermark and invalidated when
+                // one moves; only the pinned form is immortal.
+                assert!(!immutable, "a branch log read is not immutable");
+            }
+            other => panic!("expected a cacheable read, got {other:?}"),
+        }
+    }
+
+    #[test]
+    fn a_pinned_log_read_is_immortal_and_was_already() {
+        let body = Bytes::new();
+        let h = headers();
+        let req = view(
+            &Method::GET,
+            "/api/log/admin/mydb/local/commit/abc123",
+            "",
+            &h,
+            &body,
+        );
+        match plan(&req, &schema_fixture(), &AnalyzeConfig::default()) {
+            Plan::Read {
+                terms, immutable, ..
+            } => {
+                assert!(immutable, "a commit-pinned log cannot change");
+                // Nothing to depend on at a fixed commit.
+                assert!(terms.is_empty(), "a pinned read carries no terms");
+            }
+            other => panic!("expected an immutable read, got {other:?}"),
+        }
+    }
+
+    #[test]
+    fn the_two_log_forms_do_not_share_a_key() {
+        let body = Bytes::new();
+        let h = headers();
+        let live = view(&Method::GET, "/api/log/admin/mydb", "", &h, &body);
+        let pinned = view(
+            &Method::GET,
+            "/api/log/admin/mydb/local/commit/abc123",
+            "",
+            &h,
+            &body,
+        );
+        let key = |req: &ReqView<'_>| match plan(req, &schema_fixture(), &AnalyzeConfig::default())
+        {
+            Plan::Read { key, .. } => key,
+            other => panic!("expected a read, got {other:?}"),
+        };
+        // A pinned entry is immortal, so sharing a key with the live read would
+        // serve a frozen history for ever.
+        assert_ne!(key(&live), key(&pinned));
+    }
+
+    #[test]
+    fn a_log_read_of_a_different_depth_is_a_different_answer() {
+        let body = Bytes::new();
+        let h = headers();
+        let key = |query: &str| {
+            let req = view(&Method::GET, "/api/log/admin/mydb", query, &h, &body);
+            match plan(&req, &schema_fixture(), &AnalyzeConfig::default()) {
+                Plan::Read { key, .. } => key,
+                other => panic!("expected a read, got {other:?}"),
+            }
+        };
+        // `count` and `offset` decide *which* commits come back, so the newest
+        // ten and the newest five hundred must not share an entry — which is
+        // what an incremental caller asking for only the new commits relies on.
+        assert_ne!(key("count=10"), key("count=500"));
+        assert_ne!(key("count=10"), key("count=10&offset=10"));
+    }
+
+    #[test]
+    fn only_the_log_was_opened_up_among_the_pinnable_reads() {
+        let body = Bytes::new();
+        let h = headers();
+        // Each of these is a pinnable read with a read set of its own, and none
+        // has been measured: the default must still not invert for them.
+        for endpoint in ["schema", "prefixes", "frame", "changes", "diff", "history"] {
+            let path = format!("/api/{endpoint}/admin/mydb");
+            let req = view(&Method::GET, &path, "", &h, &body);
+            assert!(
+                matches!(
+                    plan(&req, &schema_fixture(), &AnalyzeConfig::default()),
+                    Plan::Bypass { .. }
+                ),
+                "/api/{endpoint} should still bypass on a branch"
+            );
+        }
     }
 
     #[test]
