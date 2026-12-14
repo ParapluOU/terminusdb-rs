@@ -80,9 +80,6 @@ pub struct XmlToInstanceParser<'a> {
     /// order-preserving walk reads an element by. See
     /// [`ElementIndex`](crate::names::ElementIndex).
     index: Option<&'a crate::names::ElementIndex>,
-    /// The namespace of every element of the document being read, by the
-    /// element's address. See [`reading`](Self::reading).
-    namespaces: std::collections::HashMap<usize, Option<String>>,
 }
 
 impl<'a> XmlToInstanceParser<'a> {
@@ -104,7 +101,6 @@ impl<'a> XmlToInstanceParser<'a> {
             schemas: schema_map,
             element_to_class: std::collections::HashMap::new(),
             index: None,
-            namespaces: std::collections::HashMap::new(),
         }
     }
 
@@ -133,7 +129,6 @@ impl<'a> XmlToInstanceParser<'a> {
             schemas: schema_map,
             element_to_class,
             index: None,
-            namespaces: std::collections::HashMap::new(),
         }
     }
 
@@ -146,87 +141,23 @@ impl<'a> XmlToInstanceParser<'a> {
         parser
     }
 
-    /// Say which document is being read, so that each of its elements is read
-    /// in the **namespace** it is in.
+    /// The namespace `elem` is in.
     ///
-    /// `root` is `xml` parsed, and has no namespaces in it: the document model
-    /// this crate is handed drops an element's prefix as it reads it and never
-    /// resolves a default namespace, so every element says it is in none. An
-    /// element's namespace decides which element it *is* — MathML's
-    /// `<annotation>` is not NISO-STS's — so the text is read once more, for
-    /// the namespaces alone, and the two are lined up in document order. They
-    /// are refused where they do not line up, which would mean the two
-    /// readings disagree about what the document's elements are.
-    ///
-    /// Without this an element is read as the document saying nothing about
-    /// its namespace: by its local name where that names one element in its
-    /// place, and refused where it names two.
-    pub fn reading(mut self, xml: &str, root: &Element) -> ParseResult<Self> {
-        use quick_xml::events::Event;
-        use quick_xml::name::ResolveResult;
-
-        let mut reader = quick_xml::NsReader::from_str(xml);
-        let mut in_order: Vec<Option<String>> = Vec::new();
-        loop {
-            let (resolved, event) = reader
-                .read_resolved_event()
-                .map_err(|e| XmlParseError::parse(format!("reading the document's namespaces: {e}")))?;
-            match event {
-                Event::Start(_) | Event::Empty(_) => in_order.push(match resolved {
-                    ResolveResult::Bound(namespace) => Some(
-                        std::str::from_utf8(namespace.as_ref())
-                            .map_err(|e| XmlParseError::parse(format!("a namespace of the document is not UTF-8: {e}")))?
-                            .to_string(),
-                    ),
-                    ResolveResult::Unbound => None,
-                    ResolveResult::Unknown(prefix) => {
-                        return Err(XmlParseError::parse(format!(
-                            "the document uses the prefix `{}` and binds it to no namespace",
-                            String::from_utf8_lossy(&prefix)
-                        )));
-                    }
-                }),
-                Event::Eof => break,
-                // Only an element has a name to resolve.
-                Event::End(_)
-                | Event::Text(_)
-                | Event::CData(_)
-                | Event::Comment(_)
-                | Event::Decl(_)
-                | Event::PI(_)
-                | Event::DocType(_) => {}
-            }
-        }
-
-        fn line_up(
-            elem: &Element,
-            in_order: &mut std::vec::IntoIter<Option<String>>,
-            held: &mut std::collections::HashMap<usize, Option<String>>,
-        ) -> ParseResult<()> {
-            let namespace = in_order.next().ok_or_else(|| {
-                XmlParseError::parse(format!("the document was read twice and `{}` is an element of one reading only", elem.local_name()))
-            })?;
-            held.insert(elem as *const Element as usize, namespace);
-            for child in &elem.children {
-                line_up(child, in_order, held)?;
-            }
-            Ok(())
-        }
-        let mut in_order = in_order.into_iter();
-        line_up(root, &mut in_order, &mut self.namespaces)?;
-        if in_order.next().is_some() {
-            return Err(XmlParseError::parse(
-                "the document was read twice and one reading holds more elements than the other",
-            ));
-        }
-        Ok(self)
-    }
-
-    /// The namespace `elem` is in, where the document being read is known.
-    fn namespace_of<'e>(&'e self, elem: &'e Element) -> Option<&'e str> {
-        match self.namespaces.get(&(elem as *const Element as usize)) {
-            Some(namespace) => namespace.as_deref(),
-            None => elem.namespace(),
+    /// An element's namespace decides which element it *is* — MathML's
+    /// `<annotation>` is not NISO-STS's — so a document that spells an element
+    /// with a prefix it binds to nothing is **refused** rather than read as an
+    /// element in no namespace, which would resolve it by its local name and
+    /// store it as whichever element of that name the place allows. The parser
+    /// cannot refuse it, a document being only as well-formed as it is, so the
+    /// prefix it read stands beside the namespace it could not find.
+    fn namespace_of<'e>(elem: &'e Element) -> ParseResult<Option<&'e str>> {
+        match (elem.namespace(), elem.prefix.as_deref()) {
+            (Some(namespace), _) => Ok(Some(namespace)),
+            (None, None) => Ok(None),
+            (None, Some(prefix)) => Err(XmlParseError::parse(format!(
+                "the document spells `{}` with the prefix `{prefix}` and binds that prefix to no namespace",
+                elem.local_name()
+            ))),
         }
     }
 
@@ -1104,7 +1035,7 @@ impl<'a> XmlToInstanceParser<'a> {
     pub fn xml_element_to_instance(&self, elem: &Element) -> ParseResult<Instance> {
         let (_, class) = self
             .index()?
-            .root(self.namespace_of(elem), elem.local_name())
+            .root(Self::namespace_of(elem)?, elem.local_name())
             .map_err(XmlParseError::invalid_structure)?;
         self.element_as(elem, class)
     }
@@ -1241,7 +1172,7 @@ impl<'a> XmlToInstanceParser<'a> {
             for (child_at, child_elem) in elem.children.iter().enumerate() {
                 let tail_piece = child_elem.tail.as_deref().and_then(|tail| text_piece(tail, false, Some(child_at) == last_text_at));
                 let union_id = child_union_schema.class_name();
-                let places = index.places(union_id, self.namespace_of(child_elem), child_elem.local_name());
+                let places = index.places(union_id, Self::namespace_of(child_elem)?, child_elem.local_name());
                 if places.is_empty() {
                     return Err(XmlParseError::invalid_structure(format!(
                         "`{}` may not hold a `{}`: its schema has no such element there",

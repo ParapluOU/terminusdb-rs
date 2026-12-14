@@ -466,7 +466,7 @@ impl XsdModel {
                 crate::xml_parser::XmlParseError::parse("XML document has no root element")
             })?;
 
-        let parser = XmlToInstanceParser::with_index(&self.tdb_schemas, &self.index).reading(xml, root)?;
+        let parser = XmlToInstanceParser::with_index(&self.tdb_schemas, &self.index);
         let instance = parser.xml_element_to_instance(root)?;
         Ok(vec![instance])
     }

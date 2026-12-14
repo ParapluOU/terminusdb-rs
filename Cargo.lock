@@ -8468,7 +8468,6 @@ dependencies = [
  "anyhow",
  "chrono",
  "heck 0.5.0",
- "quick-xml 0.31.0",
  "schemas",
  "schemas-dita",
  "schemas-dita-lce",
