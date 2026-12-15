@@ -109,7 +109,13 @@ self-contained on a bare box.
 - `build.rs` - Build script that compiles TerminusDB
 - `src/lib.rs` - Library exports for binary extraction
 - `src/main.rs` - CLI wrapper executable
-- `.deps/` - Bundled dependencies (gitignored)
+- `<repo root>/.deps/` - Bundled dependencies and the TerminusDB checkout
+  (gitignored). At the **repository root**, not beside this crate: the checkout
+  has to be inside the repository, because the server built from it resolves
+  `librust` against its build tree's absolute path at every startup — and it
+  cannot be inside this crate's directory, because cargo's `workspace.exclude`
+  is not honoured for a package nested under a member's own directory, which
+  left the server's `plugins/*` crates claimed by this workspace and refused.
 
 ## Build Time
 
@@ -176,7 +182,7 @@ effect, self-provisioned or one you set). `source` it to reproduce that env for 
 rebuild without re-deriving the `.deps` paths:
 
 ```sh
-. modules/terminusdb-rs/crates/bin/.deps/build-env.sh
+. modules/terminusdb-rs/.deps/build-env.sh
 (cd modules/terminusdb/src/rust && cargo build -p terminusdb-dylib --release \
    && cp target/release/libterminusdb_dylib.so librust.so)
 ```

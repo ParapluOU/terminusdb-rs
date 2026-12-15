@@ -93,3 +93,4 @@ manager/test-results/
 manager/tests/
 /storage/
 crates/mcp-server/.secrets.env
+/.deps/

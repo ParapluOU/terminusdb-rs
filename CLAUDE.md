@@ -240,7 +240,7 @@ workspace's `[patch.crates-io]` `terminus-store` pin already follows the same
 ParapluOU store revision that line locks. `v12.1.0-rc3-paraplu.2` — upstream rc3
 plus the background-load fix alone — is kept intact as the narrower fallback. The pin is a **tag**, and a fix
 of ours is only in the build once it is in a tag: `build.rs` updates its clone at
-`crates/bin/.deps/terminusdb-src` with `git fetch --depth=1 origin <tag>` and
+`.deps/terminusdb-src` with `git fetch --depth=1 origin <tag>` and
 `git checkout FETCH_HEAD`, which discards whatever that directory had checked out
 without saying so. So a fix goes on the fork's `main` and into a new tag
 (`…-paraplu.<n+1>`), and this default is bumped to it — never left on a branch in

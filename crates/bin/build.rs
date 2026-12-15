@@ -47,8 +47,16 @@ fn main() {
     // silent substitution the tag is there to prevent. An unstamped artifact
     // counts as unknown and is rebuilt, because keeping a server nobody can
     // identify is the fault, not the cost of rebuilding it.
+    //
+    // A local checkout is stamped with its **revision** and not only its path.
+    // A path says nothing about what is at it, so `TERMINUSDB_SOURCE` pointing
+    // at a tree that has since moved read as the same source and the cached
+    // server was kept — the same silent substitution one directory along.
     let source_stamp = match env::var("TERMINUSDB_SOURCE") {
-        Ok(path) => format!("source:{}", path),
+        Ok(path) => match head_revision(Path::new(&path)) {
+            Some(revision) => format!("source:{}@{}", path, revision),
+            None => format!("source:{}@unknown", path),
+        },
         Err(_) => format!("tag:{}", version),
     };
     let stamp_path = Path::new(&out_dir).join("terminusdb-source.stamp");
@@ -153,8 +161,29 @@ fn main() {
     let platform = detect_platform();
     println!("cargo:warning=Detected platform: {:?}", platform);
 
-    // Get crate directory for local installations
-    let deps_dir = PathBuf::from(&manifest_dir).join(".deps");
+    // Where the provisioned toolchain and the TerminusDB checkout are kept:
+    // the **repository root**, not this crate's own directory.
+    //
+    // It has to be inside the repository, because the server built out of the
+    // checkout is a SWI-Prolog saved state that resolves `librust` against its
+    // build tree's absolute path at every startup (see `clone_the_pin`). It
+    // cannot be inside *this crate*, which is a member of the workspace:
+    // cargo's `workspace.exclude` is not honoured for a package nested under a
+    // member's own directory, so the server's `plugins/*` crates — which, unlike
+    // its `src/rust`, declare no `[workspace]` of their own — were claimed by
+    // our workspace and refused with "current package believes it's in a
+    // workspace when it's not". Measured in isolation: excluding a directory
+    // beside a member works, excluding one inside a member does not, whatever
+    // the path is spelled as. That is what killed the first build ever to take
+    // the clone path.
+    //
+    // `../..` from `crates/bin` unconditionally, because this crate is
+    // `publish = false` and so is only ever built from this repository.
+    let deps_dir = PathBuf::from(&manifest_dir)
+        .parent()
+        .and_then(std::path::Path::parent)
+        .expect("crates/bin should sit two levels below the repository root")
+        .join(".deps");
     fs::create_dir_all(&deps_dir).expect("Failed to create .deps directory");
 
     // Ensure dependencies are available
@@ -188,55 +217,66 @@ fn main() {
             p.canonicalize().ok().filter(|c| c.join("Makefile").exists())
         });
 
-        if let Some(dir) = submodule {
-            println!(
-                "cargo:warning=Building from local submodule: {}",
-                dir.display()
-            );
-            dir
-        } else {
-            // Fall back to cloning from GitHub, at the tag resolved above.
-            //
-            // Every fix of ours has to be in that tag. The clone below is
-            // updated with `git fetch --depth=1 origin <version>` and
-            // `git checkout FETCH_HEAD`, so whatever is checked out in the
-            // existing `.deps` tree is discarded without a word. A fix that
-            // lives only on a branch in that directory is silently dropped the
-            // next time this runs, and the build then embeds a server without
-            // it. Fixes go on the fork's `main` and into a new tag here.
-            println!("cargo:warning=Building TerminusDB version: {}", version);
+        // **The sibling stands in for the pinned tag only when it *is* that
+        // tag.** It used to win outright, and silently: a checkout of
+        // `modules/terminusdb` at any revision was built in place of the pin
+        // while the stamp went on recording `tag:<version>`, so the artifact
+        // was misattributed by the very mechanism written to prevent that.
+        // Measured rather than reasoned: a server built here reported
+        // `12.0.3-dev` at `707231a3` under a stamp reading
+        // `tag:v12.1.0-rc3-paraplu.3`, which is six months and one whole
+        // distribution away from what every doc said we were testing against —
+        // no `distribution`, no `extensions`, no `metal` HTTP engine, and so
+        // none of the surfaces the tag exists to carry. Reactor's diff-log
+        // feed polled a route that build has never had and was refused as an
+        // invalid descriptor seven times a test.
+        //
+        // So the pin is authoritative and the sibling is only ever an
+        // optimisation: where it agrees, building it saves a clone; where it
+        // does not, it is **passed over with its revision named** and the tag
+        // is cloned. Passed over rather than refused, because refusing would
+        // break every tree whose submodule simply has not been moved, and the
+        // thing that must not happen is embedding a server nobody asked for —
+        // not building at all.
+        let at_the_pin = submodule.as_deref().and_then(|dir| {
+            let head = head_revision(dir)?;
+            let pinned = revision_of(dir, &version)?;
+            Some((head.clone(), pinned.clone(), head == pinned))
+        });
 
-            // The clone is kept, and kept HERE rather than in the temp
-            // directory, because the server we build out of it keeps a
-            // reference to it.
-            //
-            // The binary is a SWI-Prolog saved state, and it resolves
-            // `load_foreign_library(foreign(librust))` against its build tree's
-            // **absolute path** at every startup. A tree that is gone — deleted
-            // after the build, or evicted because the temp directory was a
-            // tmpfs — leaves a binary that compiles, embeds and ships perfectly
-            // and then dies on every start with
-            //
-            //     librust: cannot open shared object file: No such file or directory
-            //
-            // which says nothing about where it came from. It used to be cloned
-            // to `env::temp_dir()/terminusdb-build` and deleted on the way out,
-            // so the self-provisioning path — the one a consumer gets with no
-            // environment variables set — reliably produced a server that could
-            // not start, and `TERMINUSDB_SOURCE` "fixed" it only by making the
-            // tree persist. Which checkout is built is this crate's business and
-            // nobody else's, so it keeps one.
-            let source_dir = deps_dir.join("terminusdb-src");
-            println!(
-                "cargo:warning=Cloning TerminusDB to: {}",
-                source_dir.display()
-            );
-
-            if let Err(e) = clone_terminusdb(&version, &source_dir) {
-                panic!("Failed to clone TerminusDB: {}", e);
+        match (submodule, at_the_pin) {
+            (Some(dir), Some((_, _, true))) => {
+                println!(
+                    "cargo:warning=Building from local submodule, which is at {}: {}",
+                    version,
+                    dir.display()
+                );
+                dir
             }
-
-            source_dir
+            (Some(dir), Some((head, pinned, false))) => {
+                println!(
+                    "cargo:warning=Ignoring the local submodule at {}: it is at {} and the pin \
+                     {} is {}. Cloning the pin instead. Check that submodule out at the \
+                     tag to build it in place, or set TERMINUSDB_SOURCE to build it \
+                     deliberately.",
+                    dir.display(),
+                    &head[..head.len().min(12)],
+                    version,
+                    &pinned[..pinned.len().min(12)]
+                );
+                clone_the_pin(&version, &deps_dir)
+            }
+            (Some(dir), None) => {
+                println!(
+                    "cargo:warning=Ignoring the local submodule at {}: it could not be asked \
+                     whether it is at {} (no git, or the tag is not fetched there). Cloning \
+                     the pin instead.",
+                    dir.display(),
+                    version
+                );
+                clone_the_pin(&version, &deps_dir)
+            }
+            (None, _) => clone_the_pin(&version, &deps_dir),
         }
     };
 
@@ -435,6 +475,10 @@ struct DependencyContext {
     /// co-located `libLLVM.so`) used by `bindgen` (swipl-fli) so the build does not
     /// depend on a system libclang. Build-time only — never bundled.
     libclang_root: Option<PathBuf>,
+    /// Where all of the above was provisioned — the repository's `.deps`. Carried
+    /// rather than recomputed, so `build-env.sh` cannot be written somewhere
+    /// other than beside the toolchain it describes.
+    deps_dir: PathBuf,
 }
 
 fn ensure_dependencies(platform: Platform, deps_dir: &Path) -> Result<DependencyContext, String> {
@@ -466,6 +510,7 @@ fn ensure_dependencies(platform: Platform, deps_dir: &Path) -> Result<Dependency
         swipl_root: None,
         gmp_root: None,
         libclang_root: None,
+        deps_dir: deps_dir.to_path_buf(),
     };
 
     // Handle protoc - try to bundle it
@@ -1278,6 +1323,73 @@ fn pack_swipl_home(swipl_root: &Path, out_file: &Path) -> Result<(), String> {
     Ok(())
 }
 
+/// What `git rev-parse HEAD` says a checkout is at, if it can be asked.
+///
+/// `None` rather than a panic for every reason it can fail — no git on the
+/// PATH, not a repository, a repository with no commits — because this is used
+/// to decide whether a *convenience* applies, and the fallback is correct.
+fn head_revision(dir: &Path) -> Option<String> {
+    revision_of(dir, "HEAD")
+}
+
+/// Resolve `rev` to a commit hash within `dir`, if that repository knows it.
+///
+/// `^{commit}` so an annotated tag resolves to the commit it points at rather
+/// than to the tag object, which is what makes a tag comparable with `HEAD`.
+fn revision_of(dir: &Path, rev: &str) -> Option<String> {
+    let output = Command::new("git")
+        .arg("-C")
+        .arg(dir)
+        .arg("rev-parse")
+        .arg(format!("{}^{{commit}}", rev))
+        .output()
+        .ok()?;
+    if !output.status.success() {
+        return None;
+    }
+    let revision = String::from_utf8(output.stdout).ok()?.trim().to_string();
+    (!revision.is_empty()).then_some(revision)
+}
+
+/// Clone the pinned tag into `.deps/terminusdb-src` and answer with where it is.
+///
+/// Every fix of ours has to be in that tag. The clone is updated with
+/// `git fetch --depth=1 origin <version>` and `git checkout FETCH_HEAD`, so
+/// whatever is checked out in the existing `.deps` tree is discarded without a
+/// word. A fix that lives only on a branch in that directory is silently
+/// dropped the next time this runs, and the build then embeds a server without
+/// it. Fixes go on the fork's `main` and into a new tag here.
+///
+/// The clone is kept, and kept HERE rather than in the temp directory, because
+/// the server we build out of it keeps a reference to it. The binary is a
+/// SWI-Prolog saved state, and it resolves
+/// `load_foreign_library(foreign(librust))` against its build tree's
+/// **absolute path** at every startup. A tree that is gone — deleted after the
+/// build, or evicted because the temp directory was a tmpfs — leaves a binary
+/// that compiles, embeds and ships perfectly and then dies on every start with
+///
+///     librust: cannot open shared object file: No such file or directory
+///
+/// which says nothing about where it came from. It used to be cloned to
+/// `env::temp_dir()/terminusdb-build` and deleted on the way out, so the
+/// self-provisioning path — the one a consumer gets with no environment
+/// variables set — reliably produced a server that could not start, and
+/// `TERMINUSDB_SOURCE` "fixed" it only by making the tree persist. Which
+/// checkout is built is this crate's business and nobody else's, so it keeps
+/// one.
+fn clone_the_pin(version: &str, deps_dir: &Path) -> PathBuf {
+    println!("cargo:warning=Building TerminusDB version: {}", version);
+    let source_dir = deps_dir.join("terminusdb-src");
+    println!(
+        "cargo:warning=Cloning TerminusDB to: {}",
+        source_dir.display()
+    );
+    if let Err(e) = clone_terminusdb(version, &source_dir) {
+        panic!("Failed to clone TerminusDB: {}", e);
+    }
+    source_dir
+}
+
 fn clone_terminusdb(version: &str, dest: &Path) -> Result<(), String> {
     // If destination already exists, try to update it instead of cloning fresh
     if dest.exists() {
@@ -1637,8 +1749,23 @@ fn build_terminusdb(repo_path: &Path, ctx: &DependencyContext) -> Result<(), Str
     // that doesn't strip libraries (preserves code signatures, requires librust.dylib at runtime)
     // On Linux, use default target with 'make PROFILE=release' for standalone binary
     // Both explicitly set PROFILE=release to avoid inheriting PROFILE=debug from cargo check/build
+    //
+    // `-o generate-dev-jwks` passes over that prerequisite of `dev`, which runs
+    // `node tests/generate-dev-jwks.js` to mint an RSA key pair for the
+    // **upstream JavaScript integration tests**. It needs `tests/node_modules`,
+    // which a source clone has not got and `make install-deps` does not
+    // install, so the clone path died there — and that path had never run at
+    // all while the sibling submodule outranked the pin (the submodule has
+    // those modules installed, so nobody met this).
+    //
+    // Skipping it loses nothing: no Prolog source, no makefile and no part of
+    // the server reads `dashboard/assets/test-jwks.json`, and the other file it
+    // writes is a private key at `/tmp/test-jwt-keypair.json`, which is not
+    // something to mint as a side effect of building a dependency. Checked
+    // rather than assumed — `grep -r test-jwks` over `src/` and `distribution/`
+    // finds only the Makefile comment describing it.
     #[cfg(target_os = "macos")]
-    let make_args = &["PROFILE=release", "dev"];
+    let make_args = &["PROFILE=release", "-o", "generate-dev-jwks", "dev"];
     #[cfg(not(target_os = "macos"))]
     let make_args = &["PROFILE=release"];
 
@@ -1658,8 +1785,12 @@ fn build_terminusdb(repo_path: &Path, ctx: &DependencyContext) -> Result<(), Str
     // Persist the resolved native build environment to `.deps/build-env.sh` so future
     // MANUAL rebuilds (e.g. `cargo build -p terminusdb-dylib`) and humans can `source` it
     // instead of re-deriving the provisioned `.deps` paths. Best-effort; never fatal.
-    if let Ok(mani) = env::var("CARGO_MANIFEST_DIR") {
-        let env_file = Path::new(&mani).join(".deps").join("build-env.sh");
+    {
+        // Beside the toolchain it describes, which is `deps_dir` and not this
+        // crate's own directory: written there, it reported "No such file or
+        // directory" on every build after the move and the file documented in
+        // the README simply was not there.
+        let env_file = ctx.deps_dir.join("build-env.sh");
         let mut sh = String::from(
             "#!/bin/sh\n\
              # Auto-generated by terminusdb-bin build.rs — the native build env it resolved.\n\

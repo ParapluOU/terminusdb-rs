@@ -22,7 +22,7 @@ graph database built for the web age.
 
 The tag is cut from the fork's own `main` — we build our fork's line, not a
 point beside it — and a fix of ours counts only once it is in a tag: the clone `build.rs` keeps under
-`crates/bin/.deps/terminusdb-src` is reset to the pinned tag on every fetch, so a
+`.deps/terminusdb-src` is reset to the pinned tag on every fetch, so a
 commit left on a branch in that directory is dropped without a message. Fixes go
 on [ParapluOU/terminusdb](https://github.com/ParapluOU/terminusdb)'s `main` and
 into a new tag, which this pin then names.

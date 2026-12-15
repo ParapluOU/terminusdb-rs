@@ -33,6 +33,14 @@ members = [
     "crates/xpath",
     "crates/xsd",
 ]
+# The provisioned toolchain and the TerminusDB checkout `crates/bin/build.rs`
+# keeps. The checkout has to live inside the repository — the server it builds
+# resolves `librust` against its build tree's absolute path at every startup —
+# and its `plugins/*` crates declare no `[workspace]` of their own, so without
+# this our workspace claims them and cargo refuses to build them. It is at the
+# root and not under `crates/bin` because an exclude nested inside a member
+# package's directory is not honoured; see the comment in that build script.
+exclude = [".deps"]
 
 [workspace.dependencies]
 # Core Rust libraries

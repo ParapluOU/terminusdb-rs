@@ -40,10 +40,33 @@ Then build the dylib **directly once** so `build.rs` skips its own (bindgen-runn
 
 ## Key facts for navigating build.rs
 
-- `repo_path` (the TerminusDB checkout it builds) is the sibling `modules/terminusdb`; the
-  dylib crate is `modules/terminusdb/src/rust/terminusdb-dylib`, and `librust.so` lives at
-  `modules/terminusdb/src/rust/librust.so`.
-- Provisioned toolchain is cached under `crates/bin/.deps/` (gitignored): `swipl-env`,
+- **Which checkout it builds is the pin, not the sibling** (corrected 2026-12-15). It
+  used to be the sibling `modules/terminusdb` whenever that existed, outranking
+  `TERMINUSDB_VERSION` silently and still stamping the artifact `tag:<version>` — so a
+  server built from an unrelated revision was recorded as the pinned one, and on this
+  repository that meant shipping `12.0.3-dev` under a stamp claiming
+  `v12.1.0-rc3-paraplu.3`. Now: `TERMINUSDB_SOURCE` if set, else the sibling **when it
+  is at the pin**, else a clone of the pin at `.deps/terminusdb-src`. A sibling that is
+  not at the pin is passed over with both revisions named. So the checkout built is
+  usually `.deps/terminusdb-src`, and the dylib and `librust.so` are under
+  `<that checkout>/src/rust/`.
+- **The guard is `tests/the_server_is_the_pin.rs`, and it asks the server, not the
+  stamp.** A stamp is a claim the build makes about itself, which is what was wrong;
+  that test starts the embedded server and reads `/api/info` — the distribution, the
+  extensions it reports as carried (derived server-side from registered predicates),
+  the HTTP engine — so a mis-resolved source fails it whatever the stamp says. Branch
+  on the extensions (`ApiInfo::has`), never on the distribution: a distribution name
+  says who built the server, not what it can do.
+- **The clone path had never run, and it was broken.** With the sibling always
+  winning, nothing ever built from `.deps/terminusdb-src`; the first build that did
+  died in `make dev`'s `generate-dev-jwks` prerequisite, which runs
+  `node tests/generate-dev-jwks.js` and needs a `tests/node_modules` the clone has not
+  got and `make install-deps` does not install. The macOS make line passes it over
+  (`-o generate-dev-jwks`): it mints keys for the **upstream JavaScript** tests, and
+  nothing in `src/`, `distribution/` or the server reads what it writes — checked, not
+  assumed. If a target of `dev`'s is added upstream that the server genuinely needs,
+  this is where it will be skipped.
+- Provisioned toolchain is cached under `.deps/` (gitignored): `swipl-env`,
   `gmp`, `protoc`, `m4`, `libclang-env`, `micromamba`.
 - `build.rs` auto-injects the matching resource `-I` **only when it self-provisions**
   libclang (i.e. `LIBCLANG_PATH` unset). With an external `LIBCLANG_PATH` you must also set

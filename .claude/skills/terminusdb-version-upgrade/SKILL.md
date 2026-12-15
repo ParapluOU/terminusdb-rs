@@ -143,7 +143,7 @@ Two traps that both produce a binary that builds and then refuses to start:
 The build env script is mandatory on this host (nix gcc15/gmp `-std=gnu17`,
 libclang shim, bindgen headers, bundled `protoc`, and the openssl runtime loader
 path). It does not put `m4` on PATH; prepend
-`crates/bin/.deps/m4/x86_64-unknown-linux-gnu/bin` when a gmp/rug build script
+`.deps/m4/x86_64-unknown-linux-gnu/bin` when a gmp/rug build script
 complains. See the `tdb-build-environment` memory.
 
 ## 5. Implement, one feature at a time, each with a test
