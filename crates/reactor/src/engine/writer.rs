@@ -252,6 +252,19 @@ impl NamespaceWriter {
     // ------------------------------------------------------------------ apply
 
     fn on_commit(&mut self, cs: &ChangeSet) {
+        // Whoever noticed it asked `position_of` first, and that is not enough:
+        // our own writes and the feed are two tasks, and both can find a commit
+        // unapplied, resolve it, and send it. The slower one arrives behind the
+        // commits that followed, and applying it again would publish it as the
+        // newest: every read is then pinned at the older commit until somebody
+        // writes. Here is the only place where one of the two is first.
+        //
+        // Only while there is a head. After a rewritten history was forgotten,
+        // the first commit may well be one that was applied before.
+        if self.head_commit.is_some() && self.state.commits.contains_key(&cs.commit) {
+            tracing::debug!(ns = %self.state.ns, commit = %cs.commit, "already applied");
+            return;
+        }
         let started = Instant::now();
         let pos = self.head.next();
         let mut fired = fire(cs, &self.schema);
@@ -942,6 +955,36 @@ mod tests {
             max_tracked_keys,
             ..EngineConfig::default()
         }
+    }
+
+    /// Two tasks capture a namespace: one told of our own writes, one following
+    /// the feed. Both can find the same commit unapplied and both send it, and
+    /// the slower one arrives after the commits that followed.
+    #[test]
+    fn a_commit_that_arrives_twice_does_not_take_the_watermark_back() {
+        let (engine, mut writer) = harness_with(EngineConfig::default());
+        writer.handle(commit("c1", vec![]));
+        writer.handle(commit("c2", vec![]));
+        let reached = engine.watermark(&ns()).unwrap();
+
+        writer.handle(commit("c1", vec![]));
+
+        let now = engine.watermark(&ns()).unwrap();
+        assert_eq!(now.commit, CommitId::new("c2"), "reads would be pinned at the older one");
+        assert_eq!(now.pos, reached.pos);
+        assert_eq!(engine.position_of(&ns(), &CommitId::new("c1")), crate::engine::CommitLookup::Applied(pos(0, 1)));
+    }
+
+    /// Forgetting where we are is what a rewritten history asks for, and the head
+    /// it is then given may be a commit that was applied before.
+    #[test]
+    fn a_known_commit_can_be_the_first_one_after_the_watermark_was_forgotten() {
+        let (engine, mut writer) = harness_with(EngineConfig::default());
+        writer.handle(commit("c1", vec![]));
+        writer.handle(WriterMsg::Purge { forget_watermark: true });
+        assert!(engine.watermark(&ns()).is_none());
+        writer.handle(commit("c1", vec![]));
+        assert_eq!(engine.watermark(&ns()).unwrap().commit, CommitId::new("c1"));
     }
 
     #[test]
