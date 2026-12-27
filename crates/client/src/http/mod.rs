@@ -85,7 +85,7 @@ pub use helpers::{
     format_id,
 };
 pub use insert_result::InsertInstanceResult;
-pub use merge_branch::{MergeBranchOptions, MergeError, MergeStrategy};
+pub use merge_branch::{MERGE_BRANCH_PREFIX, MergeBranchOptions, MergeError, MergeStrategy};
 #[cfg(not(target_arch = "wasm32"))]
 pub use merge_pool::{BranchMergePool, MergePoolOptions, MergePoolStats};
 pub use migration::{MigrationOperation, MigrationOptions, MigrationResponse};

@@ -359,6 +359,14 @@ mod tests {
     /// give you one, and using it verbatim silently costs the cache all of its
     /// precision — see `commit_id_from_any`.
     #[test]
+    fn a_deleted_branch_is_told_from_a_server_that_does_not_answer() {
+        assert!(is_absent(&anyhow::anyhow!(
+            "The branch does not exist for 'admin/db/local/branch/gone'"
+        )));
+        assert!(!is_absent(&anyhow::anyhow!("connection refused")));
+    }
+
+    #[test]
     fn a_prefixed_commit_document_id_normalizes_to_the_bare_hash() {
         let bare = "vjfq3rblf2kyo0pbs60ljjvyyo1uerq";
         for spelling in [
@@ -1218,7 +1226,8 @@ impl Supervisor {
 
         // Establish the first watermark. Until this succeeds the namespace
         // cannot be served from cache at all — there is no position to pin a
-        // fill at — so keep trying.
+        // fill at — so keep trying, unless what it follows is gone.
+        let mut absent = 0u32;
         loop {
             match self
                 .clients
@@ -1233,7 +1242,23 @@ impl Supervisor {
                     }
                     Err(err) => tracing::warn!(%ns, error = %err, "bootstrap failed; retrying"),
                 },
-                Err(err) => tracing::warn!(%ns, error = %err, "could not read the head; retrying"),
+                Err(err) => {
+                    // A branch or database that was deleted between the read
+                    // that registered it and now. Counted and not believed at
+                    // once: a namespace may be registered just before it is
+                    // made.
+                    absent = if is_absent(&err) { absent + 1 } else { 0 };
+                    if absent >= ABSENT_FOR_GOOD && self.registry.untrack(&ns).is_ok() {
+                        tracing::info!(
+                            %ns,
+                            "no longer following this namespace: it does not exist. A read \
+                             registers it again if it comes back"
+                        );
+                        self.running.remove(&ns);
+                        return;
+                    }
+                    tracing::warn!(%ns, error = %err, "could not read the head; retrying");
+                }
             }
             tokio::time::sleep(std::time::Duration::from_millis(
                 self.config.capture.poll_interval_ms.max(250),
@@ -1501,6 +1526,18 @@ fn class_fingerprint(schema: &crate::schema_index::SchemaIndex) -> String {
         .collect();
     classes.sort_unstable();
     classes.join(",")
+}
+
+/// How many times in a row the server has to say a namespace does not exist
+/// before nothing follows it any more.
+const ABSENT_FOR_GOOD: u32 = 20;
+
+/// Whether the server says the branch or its database does not exist.
+fn is_absent(err: &anyhow::Error) -> bool {
+    let said = format!("{err:#}");
+    said.contains("UnresolvableAbsoluteDescriptor")
+        || said.contains("UnknownDatabase")
+        || said.contains("branch does not exist")
 }
 
 /// Is this the server refusing us a subscription slot?

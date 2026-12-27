@@ -193,7 +193,11 @@ impl BranchMergePool {
             .await
             .map_err(|_| anyhow!("merge-pool: writer semaphore closed"))?;
 
-        let temp_name = format!("_merge_branch_{}", uuid::Uuid::new_v4());
+        let temp_name = format!(
+            "{}{}",
+            super::merge_branch::MERGE_BRANCH_PREFIX,
+            uuid::Uuid::new_v4()
+        );
         let target_branch = self.target.branch.as_deref().unwrap_or("main");
         let origin_path = format!(
             "{}/{}/local/branch/{}",

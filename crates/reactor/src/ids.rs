@@ -36,6 +36,13 @@ pub struct Namespace {
 }
 
 impl Namespace {
+    /// Whether this is a branch the client made for one write and deletes
+    /// after it. Following one costs a poller that outlives the branch.
+    pub fn is_temporary(&self) -> bool {
+        self.branch
+            .starts_with(terminusdb_client::http::MERGE_BRANCH_PREFIX)
+    }
+
     /// Build a namespace from its three segments.
     pub fn new(org: impl Into<String>, db: impl Into<String>, branch: impl Into<String>) -> Self {
         Self {
@@ -472,6 +479,14 @@ impl fmt::Display for ShapeId {
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    #[test]
+    fn a_branch_made_for_one_write_is_not_followed() {
+        let named = |branch: String| Namespace::new("admin", "mydb", branch);
+        let prefix = terminusdb_client::http::MERGE_BRANCH_PREFIX;
+        assert!(named(format!("{prefix}61c3068f")).is_temporary());
+        assert!(!named("main".into()).is_temporary());
+    }
 
     #[test]
     fn namespace_paths() {

@@ -474,7 +474,7 @@ pub async fn handle(State(state): State<Arc<AppState>>, request: Request<Body>) 
         // operator asked for the other one. An application that creates a
         // database per tenant cannot list them in a file, and registering each
         // one by hand is bookkeeping it will get wrong on some path.
-        if state.config.capture.auto_register {
+        if state.config.capture.auto_register && !ns.is_temporary() {
             match state
                 .registry
                 .track(ns.clone(), crate::registry::Source::Automatic)

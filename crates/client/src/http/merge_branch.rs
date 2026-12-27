@@ -14,6 +14,10 @@ use {
     tracing::{debug, error, instrument},
 };
 
+/// What every temporary branch's name begins with. Such a branch lives for one
+/// write, so nothing that follows branches should follow one.
+pub const MERGE_BRANCH_PREFIX: &str = "_merge_branch_";
+
 /// How [`TerminusDBHttpClient::with_merge_branch`] integrates the temporary
 /// branch back into the target. TerminusDB has no 3-way merge, and the two
 /// options fail in different ways (see [`MergeError`]).
@@ -144,7 +148,7 @@ impl TerminusDBHttpClient {
         Fut: Future<Output = anyhow::Result<T>>,
     {
         // 1. Generate temporary branch name
-        let temp_branch_name = format!("_merge_branch_{}", uuid::Uuid::new_v4());
+        let temp_branch_name = format!("{MERGE_BRANCH_PREFIX}{}", uuid::Uuid::new_v4());
 
         // 2. Build paths
         let target_branch = spec.branch.as_deref().unwrap_or("main");
