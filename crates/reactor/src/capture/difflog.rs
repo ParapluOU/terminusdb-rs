@@ -275,6 +275,14 @@ impl DiffLog {
     }
 }
 
+/// An offset past the end of any log: the feed answers an empty page whose `head`
+/// says how long the log is.
+///
+/// The largest a GraphQL `Int` holds, which is 32 bits. This was `i64::MAX`, and a
+/// server refused the first question of every namespace with "Expected Int", so
+/// capture fell back to polling the head.
+const PAST_THE_HEAD: usize = i32::MAX as usize;
+
 /// The name this driver's surface reports itself under in `/api/info`.
 const EXTENSION: &str = "difflog";
 
@@ -325,9 +333,7 @@ impl CommitSource for DiffLog {
                     None => (usize::MAX, None),
                 };
                 let page = if from == usize::MAX {
-                    // `from` beyond the head returns an empty page whose `head`
-                    // tells us where to start.
-                    feed.page(&ns, i64::MAX as usize, None).await
+                    feed.page(&ns, PAST_THE_HEAD, None).await
                 } else {
                     feed.page(&ns, from, send_after).await
                 };
@@ -414,7 +420,7 @@ impl CommitHistory for DiffLog {
         if count == 0 {
             return Ok(Vec::new());
         }
-        let head = self.page(ns, i64::MAX as usize, None).await?.head.max(0) as usize;
+        let head = self.page(ns, PAST_THE_HEAD, None).await?.head.max(0) as usize;
         let from = head.saturating_sub(count);
         let page = self.page(ns, from, None).await?;
         let mut commits: Vec<LogCommit> = Vec::with_capacity(page.records.len());
@@ -445,6 +451,12 @@ impl CommitHistory for DiffLog {
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    /// GraphQL's `Int` is 32 bits, and a server that is asked for more refuses.
+    #[test]
+    fn the_offset_past_the_head_is_one_the_server_can_read() {
+        assert!(i32::try_from(PAST_THE_HEAD).is_ok());
+    }
 
     fn feed(interval: Duration) -> DiffLog {
         DiffLog::new(
