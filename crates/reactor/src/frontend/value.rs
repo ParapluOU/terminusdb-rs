@@ -139,6 +139,12 @@ pub async fn get(
     {
         return unauthorized();
     }
+    // As in `serve_read`: computed before a write that this node confirmed. A
+    // caller naming a commit asks about that commit.
+    if header_text(&headers, AT_HEADER).is_none() && state.engine.owes(&ns) {
+        state.engine.metrics().derived_misses.inc();
+        return miss(&state, &ns, "write-pending");
+    }
     let Some(watermark) = state.engine.watermark(&ns) else {
         return miss(&state, &ns, "no-watermark");
     };

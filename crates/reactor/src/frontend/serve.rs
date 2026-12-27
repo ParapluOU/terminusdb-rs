@@ -825,9 +825,13 @@ async fn serve_write(state: &AppState, request: &UpstreamRequest, ns: &Namespace
             }
             tokio::time::sleep(Duration::from_millis(5)).await;
         }
-        tracing::debug!(
-            %ns, %commit,
-            "write fence timed out; the response is correct but a later read here may lag"
+        // Not silently: whoever reads next has been told that this write
+        // succeeded, so until it is applied here they are answered by the
+        // origin and not by what was cached before it.
+        state.engine.owe(ns, &commit);
+        tracing::warn!(
+            %ns, %commit, fence_ms = state.config.consistency.write_fence_ms,
+            "write fence timed out; reads here go to the origin until this commit is applied"
         );
     }
     response
@@ -848,6 +852,13 @@ async fn serve_read(
     augment: Augment,
     decompose: Decompose,
 ) -> Response {
+    // A write this node confirmed and has not applied yet. Before the watermark
+    // is latched, see `Engine::owes`. An answer about a named commit is the same
+    // on both sides of it.
+    if !immutable && state.engine.owes(ns) {
+        return forward(state, request, CacheState::Bypass, Some("write-pending")).await;
+    }
+
     // Without a watermark there is no position to pin a fill at, so there is
     // nothing we can honestly cache.
     let Some(watermark) = state.engine.watermark(ns) else {

@@ -369,6 +369,9 @@ impl NamespaceWriter {
             pos,
             commit: new_head,
         }));
+        // A commit that is not in the new history is never applied here, and
+        // waiting for it would send every read to the origin for good.
+        self.state.owed.clear();
     }
 
     fn on_schema(&mut self, schema: Arc<SchemaIndex>) {
@@ -554,7 +557,17 @@ impl NamespaceWriter {
     }
 
     fn publish(&self, watermark: Option<Watermark>) {
+        let reached = watermark.as_ref().map(|w| w.commit.clone());
         self.state.watermark.store(watermark.map(Arc::new));
+        // After the store, so that a reader who finds nothing owed latches a
+        // watermark that has the commit in it.
+        match reached {
+            Some(commit) => {
+                self.state.owed.remove(&commit);
+            }
+            // Every read goes to the origin from here.
+            None => self.state.owed.clear(),
+        }
         self.metrics.store_bytes.set(self.store.size());
     }
 
@@ -973,6 +986,45 @@ mod tests {
         assert_eq!(now.commit, CommitId::new("c2"), "reads would be pinned at the older one");
         assert_eq!(now.pos, reached.pos);
         assert_eq!(engine.position_of(&ns(), &CommitId::new("c1")), crate::engine::CommitLookup::Applied(pos(0, 1)));
+    }
+
+    /// The write fence gave up on it, so cached answers are not to be trusted
+    /// until it is published, and are from then on.
+    #[test]
+    fn a_write_answered_early_is_owed_until_it_is_published() {
+        let (engine, mut writer) = harness_with(EngineConfig::default());
+        let c = |id: &str| CommitId::new(id);
+        engine.owe(&ns(), &c("c1"));
+        assert!(!engine.owes(&ns()), "nothing is served without a watermark");
+
+        writer.handle(commit("c1", vec![]));
+        engine.owe(&ns(), &c("c1"));
+        assert!(!engine.owes(&ns()), "it was reached before it was owed");
+
+        engine.owe(&ns(), &c("c2"));
+        engine.owe(&ns(), &c("c3"));
+        writer.handle(commit("c2", vec![]));
+        assert!(engine.owes(&ns()), "c3 is still owed");
+        writer.handle(commit("c3", vec![]));
+        assert!(!engine.owes(&ns()));
+    }
+
+    /// A commit the new history does not have never arrives.
+    #[test]
+    fn a_rewritten_history_owes_nothing() {
+        let (engine, mut writer) = harness_with(EngineConfig::default());
+        writer.handle(commit("c1", vec![]));
+        engine.owe(&ns(), &CommitId::new("lost"));
+        writer.handle(WriterMsg::NonFastForward {
+            old_head: Some(CommitId::new("c1")),
+            new_head: CommitId::new("d1"),
+            fired: None,
+        });
+        assert!(!engine.owes(&ns()));
+
+        engine.owe(&ns(), &CommitId::new("lost"));
+        writer.handle(WriterMsg::Purge { forget_watermark: true });
+        assert!(!engine.owes(&ns()));
     }
 
     /// Forgetting where we are is what a rewritten history asks for, and the head

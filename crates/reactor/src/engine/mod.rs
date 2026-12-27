@@ -43,7 +43,7 @@ use std::sync::Arc;
 
 use arc_swap::{ArcSwap, ArcSwapOption};
 use bytes::Bytes;
-use dashmap::DashMap;
+use dashmap::{DashMap, DashSet};
 use tokio::sync::{mpsc, oneshot, Notify};
 
 use crate::change::ChangeSet;
@@ -316,6 +316,12 @@ pub(crate) struct NsState {
     /// is still below `p`. The fence compares against its latched watermark for
     /// exactly that reason.
     pub(crate) commits: DashMap<CommitId, Position>,
+    /// Commits whose writer was answered before the watermark reached them.
+    ///
+    /// Not empty means that somebody on this node has been told their write
+    /// succeeded and a cached answer may still predate it. See
+    /// [`Engine::owe`].
+    pub(crate) owed: DashSet<CommitId>,
     /// Logical clock for least-recently-used accounting: every lookup takes a
     /// tick and stamps the slot it touched. One relaxed fetch-add per lookup,
     /// which is the same order of cost as the metrics counter next to it.
@@ -345,6 +351,7 @@ impl NsState {
             schema: ArcSwap::from_pointee(SchemaIndex::default()),
             slots: DashMap::new(),
             commits: DashMap::new(),
+            owed: DashSet::new(),
             clock: AtomicU64::new(0),
             schema_dirty: AtomicBool::new(false),
             schema_notify: Notify::new(),
@@ -443,6 +450,45 @@ impl Engine {
             },
             None => CommitLookup::Unknown,
         }
+    }
+
+    /// Remember a write that was answered before the watermark reached it.
+    ///
+    /// The write fence is a wait with an end. When it ends first, the client
+    /// has a success and this node still has the answers from before it, and
+    /// serving those is a read that does not see its own write. Until the
+    /// commit is published, [`Engine::owes`] is true and readers go to the
+    /// origin: slower, and never wrong.
+    ///
+    /// Only where there is a watermark. Without one every read goes to the
+    /// origin already, and the first one is taken from the head, which has this
+    /// commit in it.
+    pub fn owe(&self, ns: &Namespace, commit: &CommitId) {
+        let Some(state) = self.namespaces.get(ns).map(|state| Arc::clone(&state)) else {
+            return;
+        };
+        if state.watermark.load().is_none() {
+            return;
+        }
+        state.owed.insert(commit.clone());
+        // It may have been published between the caller's last look and the
+        // line above, and then the writer has nothing left to clear.
+        let reached = state.commits.get(commit).map(|pos| *pos.value());
+        let published = state.watermark.load().as_ref().map(|w| w.pos);
+        if reached.is_some_and(|reached| published >= Some(reached)) {
+            state.owed.remove(commit);
+        }
+    }
+
+    /// Whether a cached answer may predate a write this node has confirmed.
+    ///
+    /// Ask **before** latching the watermark: the writer publishes first and
+    /// clears after, so a `false` here means the watermark read next has the
+    /// commit in it.
+    pub fn owes(&self, ns: &Namespace) -> bool {
+        self.namespaces
+            .get(ns)
+            .is_some_and(|state| !state.owed.is_empty())
     }
 
     /// Establish a namespace's first watermark at `commit`.
