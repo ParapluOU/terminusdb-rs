@@ -5,6 +5,42 @@ revisions in §11 of that doc, which this spec implements. This file is the
 *contract*: module layout, the exact public type vocabulary, and the invariants.
 Types marked **VERBATIM** must be used exactly as written so phases compose.
 
+## What it must deliver
+
+Required by the product owner on 2026-12-28. Everything below this section is how;
+this is what it is judged by.
+
+1. **The first time may be slow.** A complex query that nobody asked before, or whose
+   data changed, costs what the database takes. That is accepted, and is no reason to
+   weaken anything below.
+2. **The same question again is fast.** While nothing it depends on has changed, it is
+   answered without a request to the database.
+3. **Answers are cached as Russian dolls.** An answer is stored as its parts, and a
+   part is shared by every answer that holds it. After a change to one part, only that
+   part and what is around it is made again; its siblings are reused.
+4. **Invalidation is correct and incremental.** A commit ends every cached answer that
+   depends on what it changed, and leaves the others alone. If it cannot be known what
+   a commit changed, too much is dropped and never too little.
+5. **A cache that does not work says so.** A read that is planned as cacheable and is
+   never stored is a defect, and so is a namespace that stays on a slower way of
+   noticing commits after the reason for it has gone.
+
+How each is checked:
+
+- 2: a test reads twice and requires the second to be a hit, for **every** kind of read
+  that is planned as cacheable.
+- 3 and 4: a test changes one of several documents, and requires the new value for that
+  one and hits for the rest.
+- 5: a test restarts the server under a running Reactor, and requires the change feed to
+  be in use again.
+
+Where this stands on 2026-12-28: `/api/log` was planned as cacheable and never stored,
+and a restart of the database left every namespace on the head poll for good. Both are
+fixed in 551d377. Still open: a check of 2 that covers every kind of read and not the
+ones somebody thought of, a test of 5 against a real server, and the pieces of a tree
+that an application puts together itself, which are Russian dolls only as far as it
+stores its own value through the derived cache.
+
 ## Non-negotiable invariants
 
 1. **Byte-faithful.** Cached and proxied bodies are `bytes::Bytes`, never
