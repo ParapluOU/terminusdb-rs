@@ -36,6 +36,7 @@ use futures_util::stream::BoxStream;
 use futures_util::StreamExt;
 use serde::Deserialize;
 
+use crate::capture::moves::{Follower, Reason};
 use crate::capture::{CommitEvent, CommitHistory, CommitSource, Interval, LogCommit};
 use crate::ids::Namespace;
 use terminusdb_client::CommitId;
@@ -57,6 +58,14 @@ pub struct DiffLog {
     user: String,
     pass: String,
     interval: Interval,
+    follower: Option<Following>,
+}
+
+/// Who says when the log is worth reading, and how often to read it regardless.
+#[derive(Clone)]
+struct Following {
+    follower: Arc<Follower>,
+    sweep: Duration,
 }
 
 impl DiffLog {
@@ -73,7 +82,16 @@ impl DiffLog {
             user: user.into(),
             pass: pass.into(),
             interval,
+            follower: None,
         }
+    }
+
+    /// Read the log of a database when `follower` says that it moved, and
+    /// otherwise only every `sweep`.
+    #[must_use]
+    pub fn following(mut self, follower: Arc<Follower>, sweep: Duration) -> Self {
+        self.follower = Some(Following { follower, sweep });
+        self
     }
 
     /// `/api/graphql/_difflog/<org>/<db>`.
@@ -134,6 +152,15 @@ impl DiffLog {
             .map(|data| data.feed)
             .ok_or_else(|| anyhow::anyhow!("diff log returned neither data nor errors"))
     }
+}
+
+/// A part of one, the same each time for a namespace and spread over all of
+/// them.
+fn share(ns: &Namespace) -> f64 {
+    use std::hash::{Hash, Hasher};
+    let mut hasher = std::collections::hash_map::DefaultHasher::new();
+    (&ns.org, &ns.db, &ns.branch).hash(&mut hasher);
+    (hasher.finish() % 1_000) as f64 / 1_000.0
 }
 
 /// Something in front of the server answered that the server is not there.
@@ -333,8 +360,14 @@ impl CommitSource for DiffLog {
             user: self.user.clone(),
             pass: self.pass.clone(),
             interval: Arc::clone(&self.interval),
+            follower: self.follower.clone(),
         };
         let ns = ns.clone();
+        let sweep = self.follower.as_ref().map(|following| following.sweep);
+        let mut wake = self
+            .follower
+            .as_ref()
+            .map(|following| following.follower.wake(&ns.db));
 
         async_stream::stream! {
             // Where we are in the log, and the commit that proves it. Both
@@ -346,6 +379,10 @@ impl CommitSource for DiffLog {
             let mut epoch: Option<String> = None;
             let mut failures: u32 = 0;
             let mut refusals: u32 = 0;
+            // Whether the last poll left nothing to ask for. Only then may the
+            // next one wait for news: a page that was full, or a position that
+            // was just learnt, wants another look whatever moves.
+            let mut settled = false;
 
             loop {
                 let base = (feed.interval)().max(Duration::from_millis(1));
@@ -354,7 +391,23 @@ impl CommitSource for DiffLog {
                 } else {
                     (base * 2u32.saturating_pow(failures.min(5))).min(MAX_BACKOFF)
                 };
-                tokio::time::sleep(wait).await;
+                match (&mut wake, sweep) {
+                    (Some(wake), Some(sweep)) if settled && wake.is_live() => {
+                        tokio::select! {
+                            () = tokio::time::sleep(sweep.max(base)) => {}
+                            reason = wake.news() => if reason == Reason::Unsure {
+                                // Everybody was told this at the same moment.
+                                tokio::time::sleep(base.mul_f64(share(&ns))).await;
+                            }
+                        }
+                    }
+                    _ => tokio::time::sleep(wait).await,
+                }
+                settled = false;
+                if let Some(wake) = &mut wake {
+                    // Before the log is read: what moves from here on is news.
+                    wake.seen();
+                }
 
                 // Until we know our offset, ask for the tail only: the point of
                 // this driver is to notice what happens from now on, and
@@ -443,6 +496,7 @@ impl CommitSource for DiffLog {
                             yield Ok(event);
                         }
                         offset = Some(page.next_offset.max(0) as usize);
+                        settled = page.next_offset >= page.head;
                     }
                     Err(error) => {
                         tracing::debug!(%ns, error = %error, "diff log poll failed; backing off");
@@ -616,6 +670,98 @@ mod tests {
         // claim about what came before it.
         assert_eq!(CommitId::new("c2"), event.commit);
         assert_eq!(None, event.parent);
+    }
+
+    /// A server that is asked for a log answers `HEAD` and counts, and whose
+    /// `moves` stay open until `move_it` says so.
+    async fn server_with_moves(
+        move_it: Arc<tokio::sync::Notify>,
+    ) -> (url::Url, Arc<std::sync::atomic::AtomicUsize>) {
+        use axum::routing::{get, post};
+        let polls = Arc::new(std::sync::atomic::AtomicUsize::new(0));
+        let counted = Arc::clone(&polls);
+        let app = axum::Router::new()
+            .route(
+                "/api/graphql/_difflog/{org}/{db}",
+                post(move || {
+                    counted.fetch_add(1, std::sync::atomic::Ordering::SeqCst);
+                    async { HEAD }
+                }),
+            )
+            .route(
+                "/api/v1/feed/moves/admin",
+                get(move |uri: axum::http::Uri| {
+                    let move_it = Arc::clone(&move_it);
+                    async move {
+                        if !uri.query().unwrap_or("").contains("epoch=e1") {
+                            return r#"{"epoch":"e1","position":7,"reset":true,"databases":[]}"#;
+                        }
+                        assert!(uri.query().unwrap().contains("after="));
+                        move_it.notified().await;
+                        r#"{"epoch":"e1","position":8,"reset":false,"databases":["people"]}"#
+                    }
+                }),
+            );
+        let listener = tokio::net::TcpListener::bind("127.0.0.1:0").await.unwrap();
+        let at = listener.local_addr().unwrap();
+        tokio::spawn(async move { axum::serve(listener, app).await.unwrap() });
+        (url::Url::parse(&format!("http://{at}")).unwrap(), polls)
+    }
+
+    #[tokio::test]
+    async fn a_followed_log_is_read_when_it_moves_and_not_otherwise() {
+        let move_it = Arc::new(tokio::sync::Notify::new());
+        let (upstream, polls) = server_with_moves(Arc::clone(&move_it)).await;
+        let polls = || polls.load(std::sync::atomic::Ordering::SeqCst);
+        let http = reqwest::Client::new();
+        let follower = Follower::start(
+            http.clone(),
+            &upstream,
+            "admin".into(),
+            "root".into(),
+            "admin",
+        );
+        let feed = DiffLog::new(
+            http,
+            upstream,
+            "admin",
+            "root",
+            Arc::new(|| Duration::from_millis(5)),
+        )
+        .following(follower, Duration::from_secs(600));
+        let mut events = feed.subscribe(&ns(), None);
+        tokio::spawn(async move { while events.next().await.is_some() {} });
+
+        tokio::time::sleep(Duration::from_millis(500)).await;
+        let quiet = polls();
+        assert!(quiet >= 1);
+        // At its own interval this would be a hundred.
+        tokio::time::sleep(Duration::from_millis(500)).await;
+        assert_eq!(quiet, polls());
+
+        move_it.notify_one();
+        tokio::time::sleep(Duration::from_millis(500)).await;
+        assert_eq!(quiet + 1, polls());
+    }
+
+    #[tokio::test]
+    async fn a_server_without_moves_is_polled() {
+        let feed = answering(vec![(404, "")]).await;
+        let follower = Follower::start(
+            reqwest::Client::new(),
+            &feed.upstream,
+            "admin".into(),
+            "root".into(),
+            "admin",
+        );
+        let polled = answering(vec![(200, HEAD), (200, NEWEST), (200, HEAD), (200, NEWEST)])
+            .await
+            .following(follower, Duration::from_secs(600));
+        let mut events = polled.subscribe(&ns(), Some(CommitId::new("c1")));
+        for _ in 0..2 {
+            let event = tokio::time::timeout(Duration::from_secs(5), events.next()).await;
+            assert!(event.unwrap().unwrap().is_ok());
+        }
     }
 
     #[tokio::test]

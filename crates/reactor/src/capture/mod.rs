@@ -18,6 +18,7 @@
 
 pub mod difflog;
 pub mod headpoll;
+pub mod moves;
 pub mod resolve;
 pub mod subscription;
 
@@ -1058,6 +1059,8 @@ pub struct Supervisor {
     /// since each was read. The second half is what lets an idle namespace be
     /// polled rarely.
     registry: crate::registry::SharedRegistry,
+    /// Who says which databases of an organization moved, one for each.
+    followers: dashmap::DashMap<String, Arc<moves::Follower>>,
 }
 
 impl Supervisor {
@@ -1075,7 +1078,22 @@ impl Supervisor {
             config,
             running: dashmap::DashSet::new(),
             registry,
+            followers: dashmap::DashMap::new(),
         }
+    }
+
+    /// The one request that follows every database of `org`.
+    fn follower(&self, org: &str, upstream: &url::Url) -> Arc<moves::Follower> {
+        let started = self.followers.entry(org.to_string()).or_insert_with(|| {
+            moves::Follower::start(
+                self.http.clone(),
+                upstream,
+                self.config.upstream.user.clone(),
+                self.config.upstream.pass.clone(),
+                org,
+            )
+        });
+        Arc::clone(&started)
     }
 
     /// The head-poll interval for a namespace, by how recently it was read.
@@ -1370,12 +1388,19 @@ impl Supervisor {
                 let watched = ns.clone();
                 match url::Url::parse(&self.config.upstream.url) {
                     Ok(upstream) => {
+                        let follower = self.follower(&ns.org, &upstream);
                         let feed = difflog::DiffLog::new(
                             self.http.clone(),
                             upstream,
                             &self.config.upstream.user,
                             &self.config.upstream.pass,
                             Arc::new(move || supervisor.poll_interval(&watched)),
+                        )
+                        .following(
+                            follower,
+                            std::time::Duration::from_millis(
+                                self.config.capture.sweep_interval_ms,
+                            ),
                         );
                         sources.push(feed.subscribe(&ns, after.clone()));
                     }

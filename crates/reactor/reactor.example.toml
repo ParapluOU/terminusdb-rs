@@ -138,6 +138,11 @@ poll_interval_ms = 150
 # and the first read after a quiet spell is a miss that goes upstream anyway.
 idle_poll_interval_ms = 5000
 idle_after_ms = 30000
+# A server with the `moves` extension says which databases of an organization
+# were written, in one request that stays open. While it does, neither interval
+# above applies: a namespace is polled when its database moves, and otherwise
+# this often, for a commit made by another process on the same store.
+sweep_interval_ms = 300000
 #
 # Namespaces registered while the process runs, rather than listed in [[namespace]].
 #

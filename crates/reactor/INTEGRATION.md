@@ -262,6 +262,11 @@ Two limits to size up front:
   tenant that is the difference between one poll loop per *active* tenant and
   one per tenant that has ever existed.
 
+  Neither applies while the server says which databases move: a server with the
+  `moves` extension holds **one request per organization** open, and a namespace
+  is polled when its database was written and otherwise every
+  `sweep_interval_ms`. The number of databases is then no load by itself.
+
 **Do not expect one subscription to cover every database.** The server keys a
 `_ChangeSet` cohort by `(database, class, operation, selection, mode)`, so a
 subscription covers one database and there is no org-wide stream; a database per

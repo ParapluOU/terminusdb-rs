@@ -409,6 +409,11 @@ pub struct CaptureConfig {
     /// serves an older snapshot rather than a wrong one — and the first read
     /// after a quiet spell is a miss that goes to the origin anyway.
     pub idle_poll_interval_ms: u64,
+    /// How often a namespace is asked for its diff log while the server says
+    /// which databases move (the `moves` extension), so that the two intervals
+    /// above do not apply. For what a server cannot say: that another process
+    /// wrote the same store. Where nothing does, this is a safety net.
+    pub sweep_interval_ms: u64,
     /// How long without a read before a namespace counts as idle.
     pub idle_after_ms: u64,
     /// Above this many changed documents in one commit, stop paying for
@@ -429,6 +434,7 @@ impl Default for CaptureConfig {
             max_tracked_namespaces: 512,
             poll_interval_ms: 150,
             idle_poll_interval_ms: 5_000,
+            sweep_interval_ms: 300_000,
             idle_after_ms: 30_000,
             diff_threshold: 2000,
             max_gap_walk: 500,
