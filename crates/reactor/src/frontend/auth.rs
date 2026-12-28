@@ -63,6 +63,8 @@ pub struct AuthGate {
     /// `(hash of the Authorization header, namespace)` → when the probe
     /// succeeded. Only successes are ever inserted.
     allowed: DashMap<(ContentHash, Namespace), Instant>,
+    /// The credential Reactor itself reads the node with, hashed.
+    own: Option<ContentHash>,
 }
 
 impl AuthGate {
@@ -73,7 +75,28 @@ impl AuthGate {
             upstream,
             ttl,
             allowed: DashMap::new(),
+            own: None,
         }
+    }
+
+    /// Do not probe for the credential Reactor reads the node with.
+    ///
+    /// Nothing is served from the cache in a namespace without a watermark, and
+    /// there is a watermark only where Reactor read the namespace with this very
+    /// credential, and goes on doing so to follow it. A probe would ask what is
+    /// already established. For an application that is the only client, and uses
+    /// one credential, that was a request per namespace per minute, for ever: the
+    /// one thing between "nothing changed" and "nothing was asked".
+    pub fn trusting_our_own(mut self, user: &str, pass: &str) -> Self {
+        self.own = self
+            .http
+            .get(self.upstream.clone())
+            .basic_auth(user, Some(pass))
+            .build()
+            .ok()
+            .and_then(|request| request.headers().get(http::header::AUTHORIZATION).cloned())
+            .map(|header| ContentHash::of(header.as_bytes()));
+        self
     }
 
     /// How many live grants are memoized, for metrics and tests.
@@ -117,6 +140,9 @@ impl AuthGate {
         let Some(auth) = auth else {
             return AuthDecision::Unknown;
         };
+        if self.own.as_ref() == Some(&ContentHash::of(auth.as_bytes())) {
+            return AuthDecision::Allowed;
+        }
         if self.memoized(auth, ns) {
             return AuthDecision::Allowed;
         }
@@ -289,6 +315,18 @@ mod tests {
             AuthDecision::Unknown,
             "a grant is per namespace"
         );
+    }
+
+    #[tokio::test]
+    async fn only_our_own_credential_is_not_asked_about() {
+        // Nothing answers a probe here, so whoever is allowed was not probed.
+        let gate = gate(Duration::from_secs(30)).trusting_our_own("admin", "root");
+        let ours = HeaderValue::from_static("Basic YWRtaW46cm9vdA==");
+        assert_eq!(gate.allows(Some(&ours), &ns()).await, AuthDecision::Allowed);
+        // admin:roo
+        let nearly = HeaderValue::from_static("Basic YWRtaW46cm9v");
+        assert_eq!(gate.allows(Some(&nearly), &ns()).await, AuthDecision::Unknown);
+        assert_eq!(gate.allows(None, &ns()).await, AuthDecision::Unknown);
     }
 
     #[tokio::test]

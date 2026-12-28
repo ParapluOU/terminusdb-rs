@@ -163,11 +163,10 @@ pub fn build_gate(config: &Config) -> anyhow::Result<Gate> {
     // A zero TTL means "probe every time", which is still a probe — not an
     // open gate. Only an explicit choice could make it open, and there is
     // deliberately no configuration key for that.
-    Ok(Gate::Probe(Arc::new(AuthGate::new(
-        reqwest::Client::new(),
-        upstream,
-        ttl,
-    ))))
+    Ok(Gate::Probe(Arc::new(
+        AuthGate::new(reqwest::Client::new(), upstream, ttl)
+            .trusting_our_own(&config.upstream.user, &config.upstream.pass),
+    )))
 }
 
 #[cfg(test)]
