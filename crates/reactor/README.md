@@ -108,8 +108,8 @@ keeps them apart:
 | Read | Depends on |
 |---|---|
 | `_count(Person: {})`, `?type=Person&counted=true` | `Members(Person)` — a create or a delete, nothing else |
-| `_count(Person: {name: {eq: "Ann"}})` | `Index{Person,name,"Ann"}` — a document entering or leaving the bucket |
-| `_count(Person: {age: {ge: "30"}})`, `_and`/`_or`/`_not` over the same | `Predicate(…)` — a document entering or leaving *that set*, decided per commit |
+| `?ids=Person/a,Person/b` | those two documents existing, and each one's contents by itself |
+| `_count(Person: {name: {eq: "Ann"}})`, `{age: {ge: "30"}}`, `_and`/`_or`/`_not` over the same | `Predicate(…)` — a document entering or leaving *that set*, decided per commit |
 | `{ Person { _id tickets { _id } } }` | membership, plus the traversed properties and their targets' membership |
 | `{ Person { _id name } }` | the above **and** every returned document's contents |
 
@@ -122,11 +122,12 @@ values, because then a field value is in the response. Reactor requires a
 *proof* of id-only-ness: an unknown field, a backlink or a `_path_to_` is enough
 to fall back, because under-invalidating an id list serves stale ids.
 
-**A filter is indexed as a predicate, not as a value.** A single `eq` names a
-bucket, so `Index{C,p,v}` can express it. Nothing else can: a range, a
-conjunction, a negation selects a set no term can name, and until now every one
-of them fell back to `Class(C)` — fired by *any* field change to *any* instance,
-so filtered lists and the counts over them thrashed on every write.
+**A filter is indexed as a predicate, not as a value.** A range, a conjunction, a
+negation selects a set no term can name; as `Class(C)` it would be fired by *any*
+field change to *any* instance. A single `eq` does name a bucket, `Index{C,p,v}`,
+but any document made or deleted in the class dirties that, and a lookup by key
+is the read there is most of. `Index` is kept for an `eq` on a datatype whose
+comparison was not measured.
 
 Reactor instead indexes the **predicate**. Capture already hands the writer the
 whole before and after document for every change, so membership can be decided

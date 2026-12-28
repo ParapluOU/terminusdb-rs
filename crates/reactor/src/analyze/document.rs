@@ -251,25 +251,30 @@ pub(super) fn plan(
 /// The parent dependency for a read that names its documents by id: "do these
 /// documents still exist, and is this still the set that comes back".
 ///
-/// `Members(class)` rather than `Doc(id)` on purpose. `Doc(id)` fires on a mere
+/// [`Term::existence`] rather than `Doc(id)` on purpose. `Doc(id)` fires on a mere
 /// field change, which would dirty the parent and force a full refetch — the
 /// exact cost decomposition removes. What the parent's content actually depends
-/// on is existence, and only a create or a delete changes that, which is what
-/// `Members` fires on. An id with no class prefix has no class whose membership
-/// we could name, so it falls back to `Doc(id)`: coarser for that one entry,
-/// and still sound.
+/// on is existence.
+///
+/// Of each document by itself, and not of its class: `Members(class)` had every
+/// read by id asked again whenever any document of the class was made. Only a
+/// read that names very many falls back to that, one term for all of them.
 fn existence_terms(ids: &[DocId]) -> Vec<Term> {
+    let each = ids.len() <= MAX_NAMED;
     let mut terms: Vec<Term> = ids
         .iter()
         .map(|id| match id.class() {
-            Some(class) => Term::Members(class),
-            None => Term::Doc(id.clone()),
+            Some(class) if !each => Term::Members(class),
+            _ => Term::existence(id.clone()),
         })
         .collect();
     terms.sort();
     terms.dedup();
     terms
 }
+
+/// The most documents whose existence is depended on one by one.
+const MAX_NAMED: usize = 512;
 
 #[cfg(test)]
 mod tests {
@@ -573,23 +578,22 @@ mod tests {
         // `Doc(id)` would fire on a field change; what the parent's content
         // actually depends on is whether the document is still there.
         assert_eq!(
-            spec_of("ids=Person/alice,Person/bob").parent_terms,
-            vec![Term::Members(cls("Person"))],
-            "one Members term covers both ids, deduplicated"
+            spec_of("ids=Person/bob,Person/alice,Person/bob").parent_terms,
+            vec![
+                Term::existence(doc("Person/alice")),
+                Term::existence(doc("Person/bob"))
+            ],
+            "theirs, and not that of every Person"
         );
-        assert_eq!(
-            spec_of("id=Person/alice").parent_terms,
-            vec![Term::Members(cls("Person"))]
-        );
-        assert_eq!(
-            spec_of("ids=Person/alice,Company/acme").parent_terms,
-            vec![Term::Members(cls("Company")), Term::Members(cls("Person"))]
-        );
-        // An id with no class prefix has no membership to name, so it falls
-        // back to the coarser-for-this-entry but sound `Doc`.
         assert_eq!(
             spec_of("id=loose").parent_terms,
-            vec![Term::Doc(doc("loose"))]
+            vec![Term::existence(doc("loose"))]
+        );
+        // One term rather than thousands, for a read that names thousands.
+        let many: Vec<String> = (0..=MAX_NAMED).map(|n| format!("Person/{n}")).collect();
+        assert_eq!(
+            spec_of(&format!("ids={}", many.join(","))).parent_terms,
+            vec![Term::Members(cls("Person"))]
         );
     }
 

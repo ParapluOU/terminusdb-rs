@@ -990,7 +990,7 @@ fn extract_root(
                     Reads::Values => out.push(Term::Doc(id)),
                     // Only the id came back, so what the answer turns on is
                     // whether that document still exists.
-                    Reads::IdsOnly => out.push(existence_term(id)),
+                    Reads::IdsOnly => out.push(Term::existence(id)),
                 },
                 None => {
                     let filter = args
@@ -1100,16 +1100,6 @@ fn count_terms(
     membership_terms(class, filter, false, schema, out)
 }
 
-/// "Does this document still exist", for an answer that carries its id and
-/// nothing else. An id with no class prefix has no membership we could name, so
-/// it falls back to the coarser whole-document term.
-fn existence_term(id: DocId) -> Term {
-    match id.class() {
-        Some(class) => Term::Members(class),
-        None => Term::Doc(id),
-    }
-}
-
 /// What a filter argument lets us say about the set it selects.
 enum FilterShape {
     /// Absent, or `{}`: the whole class. An empty filter object is what the
@@ -1150,11 +1140,17 @@ fn filter_shape(
         // predicate term would miss that, so neither is used here.
         return FilterShape::Opaque;
     }
-    if let Some((prop, value)) = equality_filter(filter) {
-        return FilterShape::Equality(prop, value);
+    // The predicate first, also for a single `eq`. A value index is dirtied by
+    // every create and delete in the class, because a dependency on one cannot
+    // tell a document it holds from one it does not: with a lookup by key per
+    // document, making one document had all the others looked up again. The
+    // predicate is evaluated against the document that came or went.
+    if let Some(pred) = build_pred(filter, class, schema, 0) {
+        return FilterShape::Predicate(Arc::new(Predicate::new(class.clone(), pred)));
     }
-    match build_pred(filter, class, schema, 0) {
-        Some(pred) => FilterShape::Predicate(Arc::new(Predicate::new(class.clone(), pred))),
+    // A range whose comparison was not measured, or no schema to know it by.
+    match equality_filter(filter) {
+        Some((prop, value)) => FilterShape::Equality(prop, value),
         None => FilterShape::Opaque,
     }
 }
@@ -1798,17 +1794,35 @@ mod tests {
 
     // ----------------------------------------------------------- extraction
 
+    /// The people called Ann, as a predicate.
+    fn named_ann() -> Term {
+        Term::Predicate(Arc::new(Predicate::new(
+            cls("Person"),
+            Pred::Cmp {
+                prop: prop("name"),
+                op: CmpOp::Eq,
+                value: Lit::Text("Ann".to_owned()),
+                order: Order::Text,
+            },
+        )))
+    }
+
+    /// Not a value index, which every person made or deleted would dirty.
     #[test]
-    fn an_equality_filter_is_a_value_index() {
+    fn an_equality_filter_is_a_predicate() {
+        let found = terms(r#"query { Person(filter: {name: {eq: "Ann"}}) { name } }"#);
+        assert!(found.contains(&named_ann()), "{found:?}");
+        assert!(!found.iter().any(|t| matches!(t, Term::Index { .. })));
+    }
+
+    #[test]
+    fn an_equality_we_have_not_measured_is_still_a_value_index() {
+        let found = terms(r#"query { Employee(filter: {salary: {eq: "10.25"}}) { salary } }"#);
         assert!(
-            terms(r#"query { Person(filter: {name: {eq: "Ann"}}) { name } }"#).contains(
-                &Term::Index {
-                    class: cls("Person"),
-                    prop: prop("name"),
-                    value: ValueKey::of(&json!("Ann"))
-                }
-            )
+            found.iter().any(|t| matches!(t, Term::Index { .. })),
+            "{found:?}"
         );
+        assert!(!found.iter().any(|t| matches!(t, Term::Predicate(_))));
     }
 
     #[test]
@@ -2138,17 +2152,13 @@ mod tests {
     }
 
     #[test]
-    fn a_filtered_count_is_a_value_index_alone() {
+    fn a_filtered_count_is_a_predicate_alone() {
         let terms = terms(r#"query { _count(Person: {name: {eq: "Ann"}}) }"#);
         assert_eq!(
             terms,
-            vec![Term::Index {
-                class: cls("Person"),
-                prop: prop("name"),
-                value: ValueKey::of(&json!("Ann"))
-            }],
-            "a document moving in or out of the bucket fires the index on both \
-             the old and the new value, so nothing coarser is needed"
+            vec![named_ann()],
+            "a document moving in or out of the set fires it, so nothing \
+             coarser is needed"
         );
     }
 
@@ -2238,24 +2248,17 @@ mod tests {
     }
 
     #[test]
-    fn an_id_only_filtered_selection_is_a_value_index() {
+    fn an_id_only_filtered_selection_is_a_predicate() {
         let a = analysis(r#"query { Person(filter: {name: {eq: "Ann"}}) { _id } }"#);
         assert!(a.id_only);
-        assert_eq!(
-            a.terms,
-            vec![Term::Index {
-                class: cls("Person"),
-                prop: prop("name"),
-                value: ValueKey::of(&json!("Ann"))
-            }]
-        );
+        assert_eq!(a.terms, vec![named_ann()]);
     }
 
     #[test]
     fn an_id_only_by_id_selection_is_an_existence_question() {
         let a = analysis(r#"query { Person(id: "Person/alice") { _id } }"#);
         assert!(a.id_only);
-        assert_eq!(a.terms, vec![Term::Members(cls("Person"))]);
+        assert_eq!(a.terms, vec![Term::existence(doc("Person/alice"))]);
     }
 
     #[test]

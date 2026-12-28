@@ -297,6 +297,16 @@ impl Term {
         out
     }
 
+    /// "This document is there, and is what it was": dirtied when it is made,
+    /// deleted or retyped, and not when one of its fields changes.
+    ///
+    /// Said as a dependency on its `@type`. A create and a delete fire
+    /// `Doc(id)`, which dirties every field of the document, and an update fires
+    /// only the fields that moved.
+    pub fn existence(id: DocId) -> Self {
+        Term::DocField(id, PropName::new("@type"))
+    }
+
     /// True if `self` (a fragment's dependency) is dirtied by `fired`.
     ///
     /// Matching is *subsumption*, not equality: `self` must be implied by

@@ -281,11 +281,13 @@ pub type TermSet = std::collections::BTreeSet<Term>;
 | `Class(C)` | anything in an unrelated class | no |
 | `Members(C)` | `Members(C)` \| `Members(D)` where `D` descends from `C` | yes |
 | `Members(C)` | `DocField(C/x,p)` | **no** |
+| `DocField(d,@type)`, the *existence* of `d` | `Doc(d)`, fired by a create or a delete of `d` | yes |
+| `DocField(d,@type)` | any field of `d` changing, or another document of its class made | **no** |
 | `ClassField(C,p)` | `DocField(C/x,p)` \| `ClassField(C,p)` \| `ClassField(D,p)` for descendant `D` | yes |
 | `ClassField(C,p)` | `DocField(C/x,q)` | **no** |
 | `Index{C,p,v}` | `Index{C,p,v}` (also for descendant class) | yes |
 | `Index{C,p,v}` | `Index{C,p,w}` | **no** |
-| `Index{C,p,v}` | `Doc(C/x)` (coarse fire, value unknown) | yes |
+| `Index{C,p,v}` | `Doc(C/x)` (coarse fire, value unknown), so every create and delete in `C`. A filter that can be evaluated is a `Predicate` for that reason | yes |
 | `Backlink{t,p,F}` | `Backlink{t,p,F}` or same with `F` a descendant | yes |
 | `Backlink{t,p,F}` | `Backlink{u,p,F}`, `u != t` | **no** |
 | `Path{_,classes}` | anything whose class is in, or descends from, a listed class | yes |
@@ -709,8 +711,8 @@ Three rules decide whether it is sound, and each has a named test:
    `graph_type`). Framing — NDJSON versus `as_list`, plus `skip`/`count` and the
    origin's order — belongs to the parent. That is what lets a by-id read and a
    `?type=` list share one child, so each warms the other.
-2. **The parent depends on membership only** (`Members(C)`, or the members of
-   the named ids' classes), and **never** on `Term::Class`, which fires on every
+2. **The parent depends on membership only** (`Members(C)`, or the existence of
+   each named document), and **never** on `Term::Class`, which fires on every
    field change and would make the parent refetch exactly the change
    decomposition exists to absorb.
 3. **Framing is learned, not assumed.** `compose.rs` records the verbatim bytes
@@ -794,9 +796,9 @@ GraphQL handling, in order:
    recording which were injected so the response can be stripped before it goes
    to the client. Keep them in the stored fragment.
 4. **Extract terms** against `SchemaIndex`:
-   - root field `C(filter: {p: {eq: v}})` → `Index{C,p,v}`; a filter we can
-     **evaluate** → `Predicate(pred)`; any other filter shape → `Class(C)` +
-     `Members(C)`; no filter → `Members(C)` + `Class(C)`.
+   - root field `C(filter: …)` with a filter we can **evaluate**, a single `eq`
+     included → `Predicate(pred)`; a single `eq` we cannot → `Index{C,p,v}`;
+     any other filter shape → `Class(C)` + `Members(C)`; no filter → `Members(C)` + `Class(C)`.
      `Class(C)` is there because the members' **field values are in the
      response**; it must not appear in the read set of an answer that carries no
      field value (see `_count` and the id-only rule below).
@@ -821,8 +823,8 @@ GraphQL handling, in order:
      and `ClassField(F,p)`.
    - `_path_to_C` → `Path { from: None, classes: <C and descendants> }`.
    - `_count(C: <filter>)` → *membership only*: no filter (or `{}`) →
-     `Members(C)`; `{p: {eq: v}}` → `Index{C,p,v}`; an evaluable filter →
-     `Predicate(pred)`; any other filter shape →
+     `Members(C)`; an evaluable filter → `Predicate(pred)`; an `eq` that is not
+     → `Index{C,p,v}`; any other filter shape →
      `Members(C)` + `Class(C)`, since the bucket cannot be named. A count is a
      statement about how many documents exist, so it cannot depend on what any of
      them contains — `Class(C)` here made paging metadata die on every write.

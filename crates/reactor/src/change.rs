@@ -556,6 +556,45 @@ mod tests {
     }
 
     #[test]
+    fn existence_is_dirtied_by_its_own_document_coming_and_going_only() {
+        let schema = schema_fixture();
+        let alice = Term::existence(doc("Person/alice"));
+        let dirtied = |change: DocChange| {
+            fire(&changeset(vec![change]), &schema)
+                .iter()
+                .any(|fired| alice.subsumes(fired, &schema))
+        };
+        let person = |id: &str, name: &str| json!({"@id": id, "@type": "Person", "name": name});
+        let id = doc("Person/alice");
+        let there = person("Person/alice", "A");
+        assert!(dirtied(DocChange::created(
+            id.clone(),
+            cls("Person"),
+            there.clone()
+        )));
+        assert!(dirtied(DocChange::deleted(
+            id.clone(),
+            cls("Person"),
+            there.clone()
+        )));
+        let mut change = DocChange::created(id.clone(), cls("Person"), person("Person/alice", "B"));
+        change.before = Some(there.clone());
+        assert!(!dirtied(change), "a field that changed");
+        let mut retyped = DocChange::created(
+            id,
+            cls("Employee"),
+            json!({"@id": "Person/alice", "@type": "Employee", "name": "A"}),
+        );
+        retyped.before = Some(there);
+        assert!(dirtied(retyped), "another type under the same id");
+        assert!(!dirtied(DocChange::created(
+            doc("Person/bob"),
+            cls("Person"),
+            person("Person/bob", "B")
+        )));
+    }
+
+    #[test]
     fn schema_change_fires_schema() {
         let schema = schema_fixture();
         let mut cs = changeset(vec![]);
