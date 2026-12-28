@@ -1033,6 +1033,9 @@ pub enum CaptureHint {
     },
 }
 
+/// How often a namespace that fell back to the head poll asks for the feed again.
+const FEED_ASKED_AGAIN: std::time::Duration = std::time::Duration::from_secs(60);
+
 /// Owns one capture task per configured namespace.
 ///
 /// Each task is independent: namespaces share no mutable state, so one
@@ -1227,7 +1230,13 @@ impl Supervisor {
         // Establish the first watermark. Until this succeeds the namespace
         // cannot be served from cache at all — there is no position to pin a
         // fill at — so keep trying, unless what it follows is gone.
+        //
+        // Twice: the head that is read first may be reset away while we get
+        // ready to start there, and then the position is one no reader should be
+        // answered at. The second reading is compared with it, like any commit
+        // that is noticed.
         let mut absent = 0u32;
+        let mut confirmed = false;
         loop {
             match self
                 .clients
@@ -1236,6 +1245,14 @@ impl Supervisor {
                 .await
             {
                 Ok(head) => match applier.apply(&ns, &CommitEvent::new(head)).await {
+                    Ok(_) if !confirmed => {
+                        confirmed = self.engine.watermark(&ns).is_some();
+                        if !confirmed {
+                            // The writer has not come to it yet.
+                            tokio::time::sleep(std::time::Duration::from_millis(5)).await;
+                        }
+                        continue;
+                    }
                     Ok(outcome) => {
                         tracing::info!(%ns, ?outcome, "capture started");
                         break;
@@ -1283,10 +1300,11 @@ impl Supervisor {
         // * back off between attempts instead of reopening every poll interval.
         let mut classes = class_fingerprint(&self.engine.schema(&ns));
         let mut demoted = false;
-        // Set when the diff log has failed often enough to be treated as
-        // absent. Sticky for the life of the task, like `demoted`: a driver
-        // that does not work here will not start working on the next rebuild,
-        // and retrying it costs the namespace its freshness every time.
+        // Set when the diff log has refused often enough to be treated as
+        // absent. Not for the life of the task: a server is upgraded, or was
+        // still starting, and the head poll costs a hundred times as much. It is
+        // asked again now and then, with the head poll still running, so that
+        // asking costs the namespace no freshness.
         let mut feed_demoted = false;
         let mut backoff =
             std::time::Duration::from_millis(self.config.capture.poll_interval_ms.max(100));
@@ -1394,6 +1412,24 @@ impl Supervisor {
                 continue;
             }
 
+            // The feed itself, to ask whether it is back.
+            let returning = (driver.reads_diff_log() && feed_fallback)
+                .then(|| url::Url::parse(&self.config.upstream.url).ok())
+                .flatten()
+                .map(|upstream| {
+                    difflog::DiffLog::new(
+                        self.http.clone(),
+                        upstream,
+                        &self.config.upstream.user,
+                        &self.config.upstream.pass,
+                        Arc::new(|| std::time::Duration::from_millis(1)),
+                    )
+                });
+            let mut ask_again = tokio::time::interval_at(
+                tokio::time::Instant::now() + FEED_ASKED_AGAIN,
+                FEED_ASKED_AGAIN,
+            );
+
             let mut merged = futures_util::stream::select_all(sources);
             let mut rebuild_subscription = false;
 
@@ -1452,6 +1488,17 @@ impl Supervisor {
                             // so this means a subscription-only namespace lost
                             // its stream.
                             None => break,
+                        }
+                    }
+                    _ = ask_again.tick(), if returning.is_some() => {
+                        if let Some(feed) = &returning {
+                            if feed.answers(&ns).await
+                                && feed.availability().await != difflog::Availability::Absent
+                            {
+                                tracing::info!(%ns, "the diff log answers again; giving up the head poll");
+                                feed_demoted = false;
+                                break;
+                            }
                         }
                     }
                     _ = self.engine.await_schema_refresh(&ns) => {

@@ -203,6 +203,9 @@ pub enum WriterMsg {
     /// A commit was captured, resolved, and verified readable. Advances the
     /// watermark.
     Commit(Box<ChangeSet>),
+    /// The first position of a namespace, if it has none by then. More than one
+    /// task may offer one, and each read the head at its own time.
+    Bootstrap(CommitId),
     /// Head moved somewhere that is not a descendant of our watermark. Bumps
     /// the epoch. `fired = None` means "we could not diff it": drop everything.
     NonFastForward {
@@ -493,16 +496,15 @@ impl Engine {
 
     /// Establish a namespace's first watermark at `commit`.
     ///
-    /// Sent as an empty, *complete* changeset: `fire` returns an empty term set,
-    /// so nothing is invalidated and the watermark simply publishes. That is the
-    /// whole bootstrap — a namespace with no watermark cannot be served from
+    /// Applied as an empty, *complete* changeset: `fire` returns an empty term
+    /// set, so nothing is invalidated and the watermark simply publishes. That is
+    /// the whole bootstrap — a namespace with no watermark cannot be served from
     /// cache at all (there is no position to pin a fill at), so capture has to
     /// do this before anything else.
+    ///
+    /// Does nothing when there is a watermark by the time the writer gets here.
     pub fn bootstrap(&self, ns: &Namespace, commit: CommitId) -> anyhow::Result<()> {
-        self.send(
-            ns,
-            WriterMsg::Commit(Box::new(ChangeSet::empty(ns.clone(), commit, None))),
-        )
+        self.send(ns, WriterMsg::Bootstrap(commit))
     }
 
     /// A debugging snapshot of a key's whole version history, for

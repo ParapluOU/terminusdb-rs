@@ -116,6 +116,9 @@ impl DiffLog {
             .send()
             .await?;
         let status = response.status();
+        if matches!(status.as_u16(), 502..=504) {
+            return Err(anyhow::Error::new(Unanswered(status)));
+        }
         let text = response.text().await?;
         if !status.is_success() {
             anyhow::bail!("diff log answered {status}: {text}");
@@ -133,11 +136,32 @@ impl DiffLog {
     }
 }
 
-/// How many consecutive failed polls mean "this driver does not work here".
+/// Something in front of the server answered that the server is not there.
+#[derive(Debug, Clone, Copy)]
+struct Unanswered(reqwest::StatusCode);
+
+impl std::fmt::Display for Unanswered {
+    fn fmt(&self, f: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
+        write!(f, "nothing answered for the diff log: {}", self.0)
+    }
+}
+
+impl std::error::Error for Unanswered {}
+
+/// Whether a failed poll says nothing about the feed, because the server was not
+/// there to be asked: it is restarting, or the network is.
+fn is_unanswered(error: &anyhow::Error) -> bool {
+    error
+        .chain()
+        .any(|cause| cause.is::<reqwest::Error>() || cause.is::<Unanswered>())
+}
+
+/// How many consecutive **refused** polls mean "this driver does not work here".
 ///
-/// Polls back off exponentially, so five is tens of seconds of trying — long
-/// enough that a restarting node is not mistaken for a node without the feed,
-/// short enough that a namespace is not stale for long.
+/// Only refusals are counted, see [`is_unanswered`]. Every failure used to be,
+/// on the reasoning that five polls take longer than a restart does; one that
+/// took a minute moved every namespace of a server to the head poll for good,
+/// and a hundred of them then kept five cores of the node busy with log reads.
 const UNUSABLE_AFTER: u32 = 5;
 
 /// The diff log has failed often enough to be treated as unavailable.
@@ -213,6 +237,13 @@ pub enum Availability {
 }
 
 impl DiffLog {
+    /// Whether the feed answers for this namespace now.
+    ///
+    /// Asked while a namespace is on the head poll, so that it can come back.
+    pub async fn answers(&self, ns: &Namespace) -> bool {
+        self.page(ns, PAST_THE_HEAD, None).await.is_ok()
+    }
+
     /// Ask `/api/info` whether this server carries the diff log.
     ///
     /// Asked of the server rather than inferred from a failed request, and
@@ -314,6 +345,7 @@ impl CommitSource for DiffLog {
             let mut last: Option<CommitId> = after;
             let mut epoch: Option<String> = None;
             let mut failures: u32 = 0;
+            let mut refusals: u32 = 0;
 
             loop {
                 let base = (feed.interval)().max(Duration::from_millis(1));
@@ -341,6 +373,7 @@ impl CommitSource for DiffLog {
                 match page {
                     Ok(page) => {
                         failures = 0;
+                        refusals = 0;
 
                         // A different root commit means a different history
                         // under the same name — a database recreated, not a
@@ -355,8 +388,34 @@ impl CommitSource for DiffLog {
 
                         if offset.is_none() {
                             // First successful poll: start at the head, so the
-                            // next one reports only new commits.
-                            offset = Some(page.head.max(0) as usize);
+                            // next one reports only new commits — after looking
+                            // at the newest one there is. Commits made between
+                            // `after` being read and now would otherwise never
+                            // be reported, and the next one would be given a
+                            // parent it does not have.
+                            let head = page.head.max(0) as usize;
+                            if head == 0 {
+                                offset = Some(0);
+                                continue;
+                            }
+                            match feed.page(&ns, head - 1, None).await {
+                                Ok(newest) => {
+                                    offset = Some(newest.next_offset.max(0) as usize);
+                                    if let Some(record) = newest.records.last() {
+                                        let commit = CommitId::from(record.commit.clone());
+                                        if last.as_ref() != Some(&commit) {
+                                            last = Some(commit.clone());
+                                            // Without a parent: what lies in
+                                            // between is the applier's to find.
+                                            yield Ok(CommitEvent::new(commit));
+                                        }
+                                    }
+                                }
+                                Err(error) => {
+                                    tracing::debug!(%ns, error = %error, "the newest commit could not be read; starting over");
+                                    failures = failures.saturating_add(1);
+                                }
+                            }
                             continue;
                         }
 
@@ -388,7 +447,11 @@ impl CommitSource for DiffLog {
                     Err(error) => {
                         tracing::debug!(%ns, error = %error, "diff log poll failed; backing off");
                         failures = failures.saturating_add(1);
-                        if failures == UNUSABLE_AFTER {
+                        if is_unanswered(&error) {
+                            continue;
+                        }
+                        refusals += 1;
+                        if refusals == UNUSABLE_AFTER {
                             // Say, once, that this is no longer a bad patch but
                             // a driver that does not work here, so capture can
                             // fall back to head polling. Without this the
@@ -397,7 +460,7 @@ impl CommitSource for DiffLog {
                             // namespace backing off forever, which for a
                             // namespace whose *only* driver is the feed means
                             // it silently stops invalidating.
-                            yield Err(anyhow::Error::new(Unusable { consecutive: failures })
+                            yield Err(anyhow::Error::new(Unusable { consecutive: refusals })
                                 .context(format!("{error}")));
                         }
                     }
@@ -515,6 +578,64 @@ mod tests {
         .unwrap();
         assert_eq!(Some(2), page.rewound_to);
         assert!(page.records.is_empty());
+    }
+
+    /// A server whose feed answers `replies` in turn, and the last one for ever.
+    async fn answering(replies: Vec<(u16, &'static str)>) -> DiffLog {
+        let listener = tokio::net::TcpListener::bind("127.0.0.1:0").await.unwrap();
+        let at = listener.local_addr().unwrap();
+        let asked = Arc::new(std::sync::atomic::AtomicUsize::new(0));
+        let app = axum::Router::new().fallback(move || {
+            let n = asked.fetch_add(1, std::sync::atomic::Ordering::SeqCst);
+            let (status, body) = replies[n.min(replies.len() - 1)];
+            async move { (axum::http::StatusCode::from_u16(status).unwrap(), body) }
+        });
+        tokio::spawn(async move { axum::serve(listener, app).await.unwrap() });
+        DiffLog::new(
+            reqwest::Client::new(),
+            url::Url::parse(&format!("http://{at}")).unwrap(),
+            "admin",
+            "root",
+            Arc::new(|| Duration::from_millis(1)),
+        )
+    }
+
+    const HEAD: &str =
+        r#"{"data":{"feed":{"epoch":"c0","head":2,"nextOffset":2,"rewoundTo":null,"records":[]}}}"#;
+    const NEWEST: &str = r#"{"data":{"feed":{"epoch":"c0","head":2,"nextOffset":2,"rewoundTo":null,"records":[{"offset":1,"commit":"c2"}]}}}"#;
+
+    #[tokio::test]
+    async fn a_restarting_server_does_not_lose_its_feed() {
+        // Longer away than the number of failures that means "unusable".
+        let mut replies = vec![(503, ""); UNUSABLE_AFTER as usize + 2];
+        replies.extend([(200, HEAD), (200, NEWEST), (200, HEAD)]);
+        let feed = answering(replies).await;
+        let mut events = feed.subscribe(&ns(), Some(CommitId::new("c1")));
+        let event = events.next().await.unwrap().expect("no verdict on the feed");
+        // And the commit made while nobody was looking is reported, without a
+        // claim about what came before it.
+        assert_eq!(CommitId::new("c2"), event.commit);
+        assert_eq!(None, event.parent);
+    }
+
+    #[tokio::test]
+    async fn a_position_that_is_the_head_already_is_not_news() {
+        let feed = answering(vec![(200, HEAD), (200, NEWEST), (200, HEAD)]).await;
+        let mut events = feed.subscribe(&ns(), Some(CommitId::new("c2")));
+        assert!(
+            tokio::time::timeout(Duration::from_millis(200), events.next())
+                .await
+                .is_err()
+        );
+    }
+
+    #[tokio::test]
+    async fn a_server_that_refuses_the_feed_is_unusable() {
+        let feed = answering(vec![(200, r#"{"errors":[{"message":"no such field"}]}"#)]).await;
+        let mut events = feed.subscribe(&ns(), None);
+        let error = events.next().await.unwrap().unwrap_err();
+        assert!(error.chain().any(|cause| cause.is::<Unusable>()));
+        assert!(!feed.answers(&ns()).await);
     }
 
     #[tokio::test]

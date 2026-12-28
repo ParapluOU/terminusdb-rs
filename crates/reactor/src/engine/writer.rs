@@ -236,6 +236,7 @@ impl NamespaceWriter {
     pub fn handle(&mut self, msg: WriterMsg) {
         match msg {
             WriterMsg::Commit(cs) => self.on_commit(&cs),
+            WriterMsg::Bootstrap(commit) => self.on_bootstrap(commit),
             WriterMsg::NonFastForward {
                 old_head,
                 new_head,
@@ -250,6 +251,21 @@ impl NamespaceWriter {
     }
 
     // ------------------------------------------------------------------ apply
+
+    fn on_bootstrap(&mut self, commit: CommitId) {
+        // Offered by whoever found no watermark, and by now there may be one: our
+        // own write and the task that starts capture both look, and the head the
+        // slower one read may since have been squashed away. Taking it would pin
+        // every read at a commit that is not on the branch, until somebody
+        // writes. Whatever the offer knew and we do not is found by following
+        // the branch from here.
+        if let Some(head) = &self.head_commit {
+            tracing::debug!(ns = %self.state.ns, %commit, %head, "a position was established already");
+            return;
+        }
+        let ns = self.state.ns.clone();
+        self.on_commit(&ChangeSet::empty(ns, commit, None));
+    }
 
     fn on_commit(&mut self, cs: &ChangeSet) {
         // Whoever noticed it asked `position_of` first, and that is not enough:
@@ -1284,6 +1300,23 @@ mod tests {
             engine.position_of(&ns(), &CommitId::new("head")),
             crate::engine::CommitLookup::Applied(pos(0, 1))
         );
+    }
+
+    /// A database is cloned, squashed, reset and written to at once. Capture read
+    /// the head before the squash and is told of the write by the time it is
+    /// ready to start there.
+    #[test]
+    fn a_late_bootstrap_does_not_take_the_watermark_back() {
+        let (engine, mut writer) = harness_with(EngineConfig::default());
+        writer.handle(WriterMsg::Bootstrap(CommitId::new("written")));
+        writer.handle(WriterMsg::Bootstrap(CommitId::new("squashed-away")));
+        let now = engine.watermark(&ns()).unwrap();
+        assert_eq!(now.commit, CommitId::new("written"));
+        assert_eq!(now.pos, pos(0, 1));
+
+        writer.handle(WriterMsg::Purge { forget_watermark: true });
+        writer.handle(WriterMsg::Bootstrap(CommitId::new("reset-to")));
+        assert_eq!(engine.watermark(&ns()).unwrap().commit, CommitId::new("reset-to"));
     }
 
     #[test]

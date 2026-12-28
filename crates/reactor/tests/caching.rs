@@ -976,3 +976,38 @@ async fn a_pinned_woql_read_caches_without_a_condition() -> Result<()> {
         })
         .await
 }
+
+/// A branch's log is stored, and a commit is what ends it.
+///
+/// It was planned as a cacheable read and never stored, because `/api/log` names
+/// its commit in the body rather than in a header.
+#[tokio::test]
+async fn a_log_is_a_hit_until_the_next_commit() -> Result<()> {
+    let server = common::upstream().await?;
+    let up = &server;
+    server
+        .with_schema::<(Person,), _, _, _>("rx_cache_log", |direct, spec| async move {
+            let args = DocumentInsertArgs::from(spec.clone());
+            direct
+                .insert_instance(&person("alice", "Ann", 30)?, args.clone())
+                .await?;
+            let reactor = Reactor::start(up, &spec.db).await?;
+            let path = format!("/api/log/admin/{}/local/branch/main?start=0&count=16", spec.db);
+
+            let first = reactor.get(&path).await?;
+            assert!(first.is_miss(), "got {}", first.cache_status());
+            let second = reactor.get(&path).await?;
+            assert!(second.is_hit(), "got {}", second.cache_status());
+            assert_eq!(first.body, second.body);
+
+            let before = reactor.head();
+            direct
+                .insert_instance(&person("bob", "Bob", 40)?, args)
+                .await?;
+            let head = reactor.await_watermark_change(before.as_ref()).await.expect("the commit is noticed");
+            let third = reactor.get(&path).await?;
+            assert_eq!(third.json()?[0]["identifier"], head.as_str());
+            Ok(())
+        })
+        .await
+}

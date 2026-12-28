@@ -1812,6 +1812,12 @@ async fn execute_fill(
         }
         Some(returned) => (watermark.pos, returned.clone()),
         None if immutable => (watermark.pos, watermark.commit.clone()),
+        // `/api/log` sends no data-version, and says it in the body instead: its
+        // first entry is the commit it was read at. Without this no log was ever
+        // stored, however the analyzer had planned it.
+        None if target.endpoint() == "log" && names_its_head(&body, &watermark.commit) => {
+            (watermark.pos, watermark.commit.clone())
+        }
         // No data-version and not an immutable pin: we cannot honestly claim
         // which commit these bytes are from.
         None => return Ok(uncacheable(upstream, "no-data-version")),
@@ -1934,6 +1940,22 @@ async fn execute_fill(
     })
 }
 
+/// Whether a log's newest entry is `head`, which is what makes it the log *at*
+/// that commit.
+///
+/// A page that starts further back does not name it, and is therefore not
+/// stored; an empty or unreadable one neither.
+fn names_its_head(body: &[u8], head: &CommitId) -> bool {
+    #[derive(serde::Deserialize)]
+    struct Entry {
+        identifier: String,
+    }
+    serde_json::from_slice::<Vec<Entry>>(body)
+        .ok()
+        .and_then(|log| log.into_iter().next())
+        .is_some_and(|newest| newest.identifier == head.as_str())
+}
+
 /// A response we will serve but not store.
 fn uncacheable(upstream: proxy::UpstreamResponse, reason: &str) -> FillOutcome {
     tracing::debug!(reason, status = %upstream.status, "response not cached");
@@ -1983,6 +2005,16 @@ mod tests {
     /// write: the data version is the token it names as its expected head, and
     /// `branch:commit:<id>` is not a data version the server can parse. See
     /// [`as_the_client_asked`].
+    #[test]
+    fn a_log_is_of_the_commit_its_newest_entry_names() {
+        let head = CommitId::new("c2");
+        let log = br#"[ {"@type":"ValidCommit","identifier":"c2"}, {"identifier":"c1"} ]"#;
+        assert!(names_its_head(log, &head));
+        assert!(!names_its_head(log, &CommitId::new("c1")));
+        assert!(!names_its_head(b"[]", &head));
+        assert!(!names_its_head(b"{}", &head));
+    }
+
     #[test]
     fn a_branch_read_is_answered_about_a_branch() {
         let branch = Target::Branch {

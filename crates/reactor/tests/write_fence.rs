@@ -11,7 +11,8 @@ use std::time::Duration;
 use axum::extract::{Request, State};
 use axum::response::{IntoResponse, Response};
 use terminusdb_reactor::config::{Config, NamespaceConfig, NamespacePolicy};
-use terminusdb_reactor::engine::Engine;
+use terminusdb_reactor::change::ChangeSet;
+use terminusdb_reactor::engine::{Engine, WriterMsg};
 use terminusdb_reactor::frontend::{self, AppState};
 use terminusdb_reactor::ids::Namespace;
 use terminusdb_reactor::store::TieredStore;
@@ -114,7 +115,9 @@ async fn a_read_after_a_write_that_is_not_applied_yet_is_answered_by_the_node() 
         let (engine, ns) = (Arc::clone(&engine), ns.clone());
         async move {
             let commit = CommitId::new(COMMITS[at]);
-            engine.bootstrap(&ns, commit.clone()).unwrap();
+            let parent = at.checked_sub(1).map(|at| CommitId::new(COMMITS[at]));
+            let nothing = ChangeSet::empty(ns.clone(), commit.clone(), parent);
+            engine.send(&ns, WriterMsg::Commit(Box::new(nothing))).unwrap();
             while engine.watermark(&ns).map(|w| w.commit) != Some(commit.clone()) {
                 tokio::time::sleep(Duration::from_millis(2)).await;
             }
