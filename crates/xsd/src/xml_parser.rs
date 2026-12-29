@@ -1132,7 +1132,12 @@ impl<'a> XmlToInstanceParser<'a> {
             // whitespace is one space; the element's own leading and trailing
             // whitespace (indentation, in a pretty-printed file) is dropped, while
             // the spaces between text and an inline element are content and stay.
-            let last_text_at = elem.children.iter().rposition(|child| child.tail.is_some());
+            //
+            // Trailing is what nothing comes after. It was the last *text*, also
+            // where an element follows it: `<p>see <code>x</code></p>` lost the
+            // space, and since the text before that was the last one then, every
+            // further save of the same content lost another.
+            let last_child_at = elem.children.len().checked_sub(1);
             // Only where the schema allows text among the children: between the
             // children of an element-only type, whitespace is layout, not content.
             let allows_text = match child_union_schema {
@@ -1162,7 +1167,7 @@ impl<'a> XmlToInstanceParser<'a> {
                 (!piece.is_empty()).then_some(piece)
             };
             if let Some(ref lead) = elem.lead {
-                let is_last = last_text_at.is_none();
+                let is_last = last_child_at.is_none();
                 if let Some(piece) = text_piece(lead, true, is_last) {
                     children.push(self.make_text_child(child_union_schema, &piece));
                 }
@@ -1170,7 +1175,7 @@ impl<'a> XmlToInstanceParser<'a> {
 
             // Child elements in document order, each followed by the text after it
             for (child_at, child_elem) in elem.children.iter().enumerate() {
-                let tail_piece = child_elem.tail.as_deref().and_then(|tail| text_piece(tail, false, Some(child_at) == last_text_at));
+                let tail_piece = child_elem.tail.as_deref().and_then(|tail| text_piece(tail, false, Some(child_at) == last_child_at));
                 let union_id = child_union_schema.class_name();
                 let places = index.places(union_id, Self::namespace_of(child_elem)?, child_elem.local_name());
                 if places.is_empty() {
