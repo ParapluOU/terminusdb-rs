@@ -26,7 +26,8 @@ this is what it is judged by.
    noticing commits after the reason for it has gone.
 6. **Following costs what happens, not what exists.** A database in which nothing is
    written costs the server nothing, however many there are and however often they are
-   read. One request for each organization says which of them moved.
+   read. One request for each organization says which of them moved. A database that is
+   deleted is not asked after any more.
 
 How each is checked:
 
@@ -37,7 +38,8 @@ How each is checked:
 - 5: a test restarts the server under a running Reactor, and requires the change feed to
   be in use again.
 - 6: a test follows a database in which nothing happens and requires no further polls,
-  and one poll when it moves.
+  and one poll when it moves. Another deletes a database that is followed, and requires
+  that it is let go, and followed again when it is made again.
 
 Where this stands on 2026-12-28: `/api/log` was planned as cacheable and never stored,
 and a restart of the database left every namespace on the head poll for good. Both are

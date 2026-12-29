@@ -50,6 +50,24 @@ pub struct HeadPoll {
 /// minute is exactly when we most want to notice it coming back.
 const MAX_BACKOFF: Duration = Duration::from_secs(5);
 
+/// How many times in a row a server has to say that what is polled does not
+/// exist before it is reported as [`Gone`]. Each wait is longer than the one
+/// before, so this is half a minute for a namespace that is polled once a
+/// second: longer than a database takes to be replaced by another of its name.
+const GONE_AFTER: u32 = 7;
+
+/// The branch or its database was deleted.
+#[derive(Debug, Clone, Copy)]
+pub struct Gone;
+
+impl std::fmt::Display for Gone {
+    fn fmt(&self, f: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
+        f.write_str("what was followed here does not exist any more")
+    }
+}
+
+impl std::error::Error for Gone {}
+
 impl HeadPoll {
     /// Build a driver with a fixed interval.
     pub fn new(client: Arc<TerminusDBHttpClient>, interval: Duration) -> Self {
@@ -83,6 +101,7 @@ impl CommitSource for HeadPoll {
             // therefore one redundant log walk) on every restart.
             let mut last = after;
             let mut failures: u32 = 0;
+            let mut absent: u32 = 0;
             loop {
                 // Asked for every tick: a namespace that goes quiet backs off
                 // without the stream being torn down and rebuilt.
@@ -96,6 +115,7 @@ impl CommitSource for HeadPoll {
                 match client.get_latest_commit_id(&spec).await {
                     Ok(head) => {
                         failures = 0;
+                        absent = 0;
                         if last.as_ref() == Some(&head) {
                             // The common case. Nothing to report.
                             continue;
@@ -110,6 +130,12 @@ impl CommitSource for HeadPoll {
                     Err(err) => {
                         tracing::debug!(%ns, error = %err, "head poll failed; backing off");
                         failures = failures.saturating_add(1);
+                        absent = if super::is_absent(&err) { absent + 1 } else { 0 };
+                        if absent == GONE_AFTER {
+                            // Said once. Whoever may stop asking decides; if
+                            // nobody does, it is asked at the longest interval.
+                            yield Err(err.context(Gone));
+                        }
                     }
                 }
             }

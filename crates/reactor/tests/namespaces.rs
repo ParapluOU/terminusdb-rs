@@ -226,6 +226,45 @@ async fn untracking_stops_caching_and_drops_what_was_cached() -> Result<()> {
         .await
 }
 
+/// A database that is deleted while it is followed has to be let go of. It used
+/// to be asked after once every few seconds until the process ended: after 525
+/// were deleted that was 6300 requests a minute, each logged as an error by the
+/// server.
+#[tokio::test]
+async fn a_database_deleted_while_followed_is_let_go() -> Result<()> {
+    let server = common::upstream().await?;
+    let up = &server;
+    server
+        .with_schema::<(Person,), _, _, _>("rx_ns_deleted", |direct, spec| async move {
+            let reactor = Reactor::start(up, &spec.db).await?;
+            let room = second_database(&direct, &format!("{}_room", spec.db)).await?;
+            let room_ns = ns_of(&room);
+            let register = json!({"org": "admin", "db": room.db});
+            reactor
+                .post("/_reactor/namespace", register.clone())
+                .await?;
+            assert!(await_watermark(&reactor, &room_ns).await);
+
+            direct.delete_database(&room.db).await?;
+            let forgotten = common::eventually(Duration::from_secs(90), || {
+                reactor.engine.watermark(&room_ns).is_none()
+            })
+            .await;
+            assert!(forgotten, "it is still followed");
+
+            // Made again under the same name, it is followed again.
+            let again = second_database(&direct, &room.db).await?;
+            let answer = reactor.post("/_reactor/namespace", register).await?;
+            assert_eq!(answer.status, 200, "{}", answer.text());
+            assert!(await_watermark(&reactor, &room_ns).await);
+            assert_eq!(200, reactor.get(&read(&again)).await?.status);
+
+            direct.delete_database(&room.db).await?;
+            Ok(())
+        })
+        .await
+}
+
 /// A configured namespace is the operator's statement of intent, and a process
 /// that forgot it on request would track it again on restart anyway.
 #[tokio::test]

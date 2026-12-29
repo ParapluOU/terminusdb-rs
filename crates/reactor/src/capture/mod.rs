@@ -1283,13 +1283,7 @@ impl Supervisor {
                     // once: a namespace may be registered just before it is
                     // made.
                     absent = if is_absent(&err) { absent + 1 } else { 0 };
-                    if absent >= ABSENT_FOR_GOOD && self.registry.untrack(&ns).is_ok() {
-                        tracing::info!(
-                            %ns,
-                            "no longer following this namespace: it does not exist. A read \
-                             registers it again if it comes back"
-                        );
-                        self.running.remove(&ns);
+                    if absent >= ABSENT_FOR_GOOD && self.let_go(&ns) {
                         return;
                     }
                     tracing::warn!(%ns, error = %err, "could not read the head; retrying");
@@ -1487,6 +1481,16 @@ impl Supervisor {
                                     demoted = true;
                                     break;
                                 }
+                                if err.is::<headpoll::Gone>() {
+                                    // Deleted while it was followed. Without
+                                    // this it is asked after until the process
+                                    // ends, and so is every other one that is
+                                    // ever deleted.
+                                    if self.let_go(&ns) {
+                                        return;
+                                    }
+                                    continue;
+                                }
                                 if err.chain().any(|cause| cause.is::<difflog::Unusable>()) {
                                     // The feed is not working here and is not
                                     // going to start. Rebuild with head
@@ -1566,6 +1570,32 @@ impl Supervisor {
                 .await;
             }
         }
+    }
+
+    /// Stop following a namespace that does not exist. `false` if the
+    /// configuration names it, because then it is followed whatever happens.
+    fn let_go(&self, ns: &Namespace) -> bool {
+        // Before the registry forgets it: from then on a read may register it
+        // again, and that has to start a task instead of finding this one.
+        self.running.remove(ns);
+        if self.registry.untrack(ns).is_err() {
+            self.running.insert(ns.clone());
+            return false;
+        }
+        // The position too: it is one of a history that is gone, and a database
+        // made again under this name must not look current at it.
+        let forget = WriterMsg::Purge {
+            forget_watermark: true,
+        };
+        if let Err(error) = self.engine.send(ns, forget) {
+            tracing::warn!(%ns, %error, "no longer followed, but what was cached of it stays");
+        }
+        tracing::info!(
+            %ns,
+            "no longer following this namespace: it does not exist. A read \
+             registers it again if it comes back"
+        );
+        true
     }
 
     /// Wait briefly for the writer to apply a schema refresh.
