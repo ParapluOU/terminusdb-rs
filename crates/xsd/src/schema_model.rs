@@ -247,6 +247,13 @@ fn anonymous(ct: &Arc<RustComplexType>, fallback: &str) -> String {
     format!("{ANONYMOUS}{:x}{ANONYMOUS}{fallback}", Arc::as_ptr(ct) as usize)
 }
 
+/// Whether an element with this anonymous type is held as a class of the type's own:
+/// where it extends nothing, and where it holds text and carries attributes (see
+/// `extract_type_from_element`). Every other is held as what it extends.
+fn is_a_class_of_its_own(ct: &RustComplexType) -> bool {
+    ct.base_type.is_none() || (ct.has_simple_content() && ct.attributes.iter_attributes().next().is_some())
+}
+
 /// The two halves of [`anonymous`], if `name` is one.
 fn as_anonymous(name: &str) -> Option<(&str, &str)> {
     name.strip_prefix(ANONYMOUS)?.split_once(ANONYMOUS)
@@ -530,7 +537,7 @@ impl XsdSchema {
             }
         }
 
-        Self::collect_anonymous_text_types(schema, &mut complex_types);
+        Self::collect_local_anonymous_types(schema, &mut complex_types);
 
         // Process imported schemas to extract their elements and types
         // This ensures elements from external namespaces (MathML, XInclude, TBX, etc.) are available
@@ -584,7 +591,7 @@ impl XsdSchema {
                     &mut complex_types,
                 );
 
-                Self::collect_anonymous_text_types(imported_schema, &mut complex_types);
+                Self::collect_local_anonymous_types(imported_schema, &mut complex_types);
             }
         }
 
@@ -673,64 +680,64 @@ impl XsdSchema {
     ///
     /// This function walks through all groups in a schema and extracts local element
     /// declarations as if they were global elements.
-    /// Collect the anonymous types of **local** elements that hold text and carry
-    /// attributes, so that each has a class to be stored as.
+    /// Collect the anonymous types of **local** elements that a class is made of, so
+    /// that what [`Self::extract_type_from_element`] refers to is there.
     ///
-    /// [`Self::extract_type_from_element`] stops flattening such a type to its base
-    /// and names it after its element; this is what makes that name resolve. The
-    /// anonymous types of *global* elements are collected above, and those inside
-    /// named groups by [`Self::extract_local_elements_from_groups`]; an element
-    /// declared in the content model of a complex type — `<xs:element name="step">`
-    /// inside a `<xs:sequence>` — was in neither, so its type existed nowhere and a
-    /// property typed by it would name a class the schema does not have.
+    /// The anonymous types of *global* elements are collected above, and those inside
+    /// named groups of an import by [`Self::extract_local_elements_from_groups`]; an
+    /// element declared in the content model of a complex type is in neither. Of those
+    /// only the types that hold text and carry attributes were collected here, and only
+    /// one level down. The rest was referred to and was not there, and a server refuses
+    /// the whole of a schema for one such reference: no publication could be stored of
+    /// one whose elements hold elements declared in place.
     ///
-    /// Only types that hold text *and* carry attributes are collected: those are the
-    /// ones that had nowhere to keep the attributes. Everything else is untouched, so
-    /// no schema that stored correctly before stores differently now.
-    ///
-    /// Known limit: the class is named after the element, as it is for a global one,
-    /// so two different anonymous types on elements of the same name would want one
-    /// class. The first collected wins (the generator deduplicates by name). Naming
-    /// them apart would put a new kind of name into every generated schema, which is
-    /// a decision on its own.
-    fn collect_anonymous_text_types(schema: In<'_>, complex_types: &mut Vec<XsdComplexType>) {
+    /// A type inside another anonymous one is named by the way to it, so that two
+    /// `Position`s in two elements of one type are told apart.
+    fn collect_local_anonymous_types(schema: In<'_>, complex_types: &mut Vec<XsdComplexType>) {
         use xmlschema::validators::complex_types::ComplexContent;
         use xmlschema::validators::groups::GroupParticle;
 
-        fn walk(
-            particles: &[GroupParticle],
-            schema: In<'_>,
-            owner: &str,
-            found: &mut Vec<XsdComplexType>,
-            depth: usize,
-        ) {
-            // A content model can reach itself through a group; the depth is the
-            // guard, as it is elsewhere in this file.
-            if depth > 24 {
-                return;
-            }
-            for particle in particles {
-                match particle {
-                    GroupParticle::Element(ep) => {
-                        let Some(elem) = &ep.element_decl else { continue };
-                        let xmlschema::validators::ElementType::Complex(ct) = &elem.element_type else { continue };
-                        if ct.name.is_some() {
-                            continue;
+        struct Walk<'s> {
+            schema: In<'s>,
+            /// And whether it is a text type of the first level.
+            found: Vec<(XsdComplexType, bool)>,
+            /// What was looked into, by declaration: a type can hold itself.
+            entered: std::collections::HashSet<*const RustComplexType>,
+        }
+
+        impl Walk<'_> {
+            fn particles(&mut self, particles: &[GroupParticle], owner: &str, first: bool, depth: usize) {
+                // A content model can reach itself through a group; the depth is the
+                // guard, as it is elsewhere in this file.
+                if depth > 24 {
+                    return;
+                }
+                for particle in particles {
+                    match particle {
+                        GroupParticle::Element(ep) => {
+                            let Some(elem) = &ep.element_decl else { continue };
+                            let xmlschema::validators::ElementType::Complex(ct) = &elem.element_type else { continue };
+                            if ct.name.is_some() || !is_a_class_of_its_own(ct) {
+                                continue;
+                            }
+                            let always = first && ct.has_simple_content();
+                            self.found.push((XsdSchema::anonymous_type(&ep.name, ct, self.schema, Some(owner)), always));
+                            if !self.entered.insert(Arc::as_ptr(ct)) {
+                                continue;
+                            }
+                            if let ComplexContent::Group(group) = &ct.content {
+                                self.particles(&group.particles, &format!("{owner}-{}", ep.name.local_name), false, depth + 1);
+                            }
                         }
-                        if !(ct.has_simple_content() && ct.attributes.iter_attributes().next().is_some()) {
-                            continue;
-                        }
-                        found.push(XsdSchema::anonymous_type(&ep.name, ct, schema, Some(owner)));
+                        GroupParticle::Group(nested) => self.particles(&nested.particles, owner, first, depth + 1),
+                        // A wildcard declares no element, so it holds no such type.
+                        GroupParticle::Any(_) => {}
                     }
-                    GroupParticle::Group(nested) => walk(&nested.particles, schema, owner, found, depth + 1),
-                    // A wildcard declares no element, so it holds no such type.
-                    GroupParticle::Any(_) => {}
                 }
             }
         }
 
-        let mut found = Vec::new();
-        let models = schema
+        let mut models: Vec<_> = schema
             .types()
             .filter_map(|(name, global)| match global {
                 xmlschema::validators::GlobalType::Complex(ct) => Some((name.local_name.clone(), ct.clone())),
@@ -739,15 +746,27 @@ impl XsdSchema {
             .chain(schema.elements().filter_map(|(name, elem)| match &elem.element_type {
                 xmlschema::validators::ElementType::Complex(ct) => Some((name.local_name.clone(), ct.clone())),
                 _ => None,
-            }));
+            }))
+            .collect();
+        // The schema's own map has no order, and a name must not depend on one.
+        models.sort_by(|(a, _), (b, _)| a.cmp(b));
+        let mut walk = Walk { schema, found: Vec::new(), entered: Default::default() };
         for (owner, ct) in models {
             if let ComplexContent::Group(group) = &ct.content {
-                walk(&group.particles, schema, &owner, &mut found, 0);
+                walk.particles(&group.particles, &owner, true, 0);
             }
         }
         // Each is the declaration it is; `name_anonymous_types` keeps one per
-        // declaration and names it by the smallest place it was reached from.
-        complex_types.extend(found);
+        // declaration and names it by the smallest place it was reached from. One
+        // that its group has named already keeps that name, or what is stored under
+        // it is lost; a text type of the first level has always taken part.
+        let named: std::collections::HashSet<String> = complex_types.iter().map(|ct| ct.name.clone()).collect();
+        complex_types.extend(
+            walk.found
+                .into_iter()
+                .filter(|(ct, always)| *always || !named.contains(&ct.name))
+                .map(|(ct, _)| ct),
+        );
     }
 
     fn extract_local_elements_from_groups(
@@ -1150,19 +1169,15 @@ impl XsdSchema {
                 // back as `<step>Mix.</step>`: silent loss of the attribute on every
                 // save. An anonymous simpleContent type with no attributes keeps being
                 // stored as its text, because there is nothing else in it to lose.
-                if ct.has_simple_content() && ct.attributes.iter_attributes().next().is_some() {
+                if is_a_class_of_its_own(ct) {
                     return anonymous(ct, &elem.name.to_string());
                 }
-                // For anonymous types, check if they extend a named base type
+                // Any other is what it extends, where it extends something.
                 // This is common in DITA where <xs:element name="title"> has an inline
                 // complex type that extends "title.class"
                 if let Some(base_type) = &ct.base_type {
                     return base_type.to_string();
                 }
-                // Anonymous type with no base - use the element's own name as the type reference.
-                // We generate a TerminusDB schema class for each global element with an anonymous
-                // complex type, so the element name (PascalCased) is the correct type reference.
-                //
                 // Referred to by the declaration and not by the name, which
                 // `name_anonymous_types` resolves: two local elements of one
                 // name are two types.
